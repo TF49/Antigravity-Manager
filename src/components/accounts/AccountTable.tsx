@@ -32,6 +32,7 @@ import {
     Circle,
     Sparkles,
     Tag,
+    Folder,
     Clock,
     ArrowUpDown,
     ArrowUp,
@@ -100,6 +101,7 @@ interface AccountTableProps {
     onToggleProxy: (accountId: string) => void;
     onWarmup?: (accountId: string) => void;
     onUpdateLabel?: (accountId: string, label: string) => void;
+    onEditGroup?: (accountId: string) => void;
     /** 拖拽排序回调，当用户完成拖拽时触发 */
     onReorder?: (accountIds: string[]) => void;
     onViewError: (accountId: string) => void;
@@ -128,6 +130,7 @@ interface SortableRowProps {
     onToggleProxy: () => void;
     onWarmup?: () => void;
     onUpdateLabel?: (label: string) => void;
+    onEditGroup?: () => void;
     onViewError: () => void;
     isDragDisabled?: boolean;
     hideClaudeGptQuota?: boolean;
@@ -149,6 +152,7 @@ interface AccountRowContentProps {
     onToggleProxy: () => void;
     onWarmup?: () => void;
     onUpdateLabel?: (label: string) => void;
+    onEditGroup?: () => void;
     onViewError: () => void;
     hideClaudeGptQuota?: boolean;
 }
@@ -198,6 +202,7 @@ function SortableAccountRow({
     onToggleProxy,
     onWarmup,
     onUpdateLabel,
+    onEditGroup,
     onViewError,
     isDragDisabled = false,
     hideClaudeGptQuota = false,
@@ -284,6 +289,7 @@ function SortableAccountRow({
                 onToggleProxy={onToggleProxy}
                 onWarmup={onWarmup}
                 onUpdateLabel={onUpdateLabel}
+                onEditGroup={onEditGroup}
                 onViewError={onViewError}
                 hideClaudeGptQuota={hideClaudeGptQuota}
             />
@@ -311,6 +317,7 @@ function AccountRowContent({
     onToggleProxy,
     onWarmup,
     onUpdateLabel,
+    onEditGroup,
     onViewError,
     hideClaudeGptQuota = false,
 }: AccountRowContentProps) {
@@ -563,6 +570,21 @@ function AccountRowContent({
                                         : t('accounts.model_access.badge_deny', '黑名单')}
                                 </span>
                             </span>
+                        )}
+
+                        {account.account_group && (
+                            <button
+                                type="button"
+                                onClick={(event) => {
+                                    event.stopPropagation();
+                                    onEditGroup?.();
+                                }}
+                                className="inline-flex items-center gap-1 max-w-[180px] px-2 py-0.5 rounded-md bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/40 dark:hover:bg-sky-900/50 text-sky-700 dark:text-sky-300 text-[10px] font-bold border border-sky-200/60 dark:border-sky-800/50 transition-colors"
+                                title={account.account_group}
+                            >
+                                <Folder className="w-2.5 h-2.5 shrink-0" />
+                                <span className="truncate">{account.account_group}</span>
+                            </button>
                         )}
 
 
@@ -867,6 +889,7 @@ function AccountRowContent({
                     }}
                     onExport={onExport}
                     onUpdateLabel={onUpdateLabel}
+                    onOpenGroupEditor={onEditGroup}
                     onDelete={() => {
                         setIsActionsModalOpen(false);
                         onDelete();
@@ -906,6 +929,7 @@ function AccountTable({
     onReorder,
     onWarmup,
     onUpdateLabel,
+    onEditGroup,
     onViewError,
     sortState,
     hasArgonQuotaGroup,
@@ -1203,6 +1227,7 @@ function AccountTable({
                                     onToggleProxy={() => onToggleProxy(account.id)}
                                     onWarmup={onWarmup ? () => onWarmup(account.id) : undefined}
                                     onUpdateLabel={onUpdateLabel ? (label: string) => onUpdateLabel(account.id, label) : undefined}
+                                    onEditGroup={onEditGroup ? () => onEditGroup(account.id) : undefined}
                                     onViewError={() => onViewError(account.id)}
                                     isDragDisabled={isSortingActive}
                                     hideClaudeGptQuota={hideClaudeGptQuota}

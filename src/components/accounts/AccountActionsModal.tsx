@@ -7,6 +7,7 @@ import {
     Terminal,
     ArrowRightLeft,
     Tag,
+    Folder,
     Sparkles,
     Smartphone,
     Info,
@@ -35,6 +36,7 @@ export interface AccountActionsModalProps {
     onExport: () => void;
     onUpdateLabel?: (newLabel: string) => Promise<void> | void;
     onOpenTagEditor?: () => void;
+    onOpenGroupEditor?: () => void;
     onDelete: () => void;
     isSwitching?: boolean;
     isRefreshing?: boolean;
@@ -54,6 +56,7 @@ export default function AccountActionsModal({
     onExport,
     onUpdateLabel,
     onOpenTagEditor,
+    onOpenGroupEditor,
     onDelete,
     isSwitching = false,
     isRefreshing = false,
@@ -352,6 +355,34 @@ export default function AccountActionsModal({
                                             )}
                                         </div>
                                     </button>
+
+                                    {/* Account Group */}
+                                    {onOpenGroupEditor && (
+                                        <button
+                                            onClick={() => {
+                                                onClose();
+                                                onOpenGroupEditor();
+                                            }}
+                                            className="w-full flex items-center justify-between p-3 rounded-xl border border-gray-200 dark:border-base-200 hover:border-sky-500 dark:hover:border-sky-500 hover:bg-sky-50/40 dark:hover:bg-sky-500/10 transition-all text-left group"
+                                        >
+                                            <div className="flex items-center gap-3 min-w-0">
+                                                <div className="p-2 rounded-lg bg-sky-50 text-sky-600 dark:bg-sky-500/15 dark:text-sky-400 flex-shrink-0">
+                                                    <Folder size={18} />
+                                                </div>
+                                                <div>
+                                                    <div className="text-xs font-semibold text-gray-900 dark:text-base-content">
+                                                        {t('accounts.groups.manage', '账号分组')}
+                                                    </div>
+                                                    <div className="text-[11px] text-gray-500 dark:text-gray-400">
+                                                        {t('accounts.groups.manage_desc', '将账号移入一个独立分组')}
+                                                    </div>
+                                                </div>
+                                            </div>
+                                            <span className="max-w-[180px] truncate px-2 py-0.5 text-[10px] bg-sky-50 dark:bg-sky-900/30 text-sky-600 dark:text-sky-300 rounded-md font-medium border border-sky-200/50 dark:border-sky-800/40">
+                                                {account.account_group || t('accounts.groups.ungrouped', '未分组')}
+                                            </span>
+                                        </button>
+                                    )}
 
                                     {/* Warmup */}
                                     {onWarmup && (

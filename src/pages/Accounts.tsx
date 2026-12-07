@@ -6,6 +6,7 @@ import {
   ArrowUpDown,
   BookCopy,
   Download,
+  FolderTree,
   LayoutGrid,
   List,
   Search,
@@ -25,6 +26,8 @@ import DeviceFingerprintDialog from "../components/accounts/DeviceFingerprintDia
 import ModalDialog from "../components/common/ModalDialog";
 import Pagination from "../components/common/Pagination";
 import AccountErrorDialog from "../components/accounts/AccountErrorDialog";
+import AccountGroupEditorModal from "../components/accounts/AccountGroupEditorModal";
+import AccountGroupManagerModal from "../components/accounts/AccountGroupManagerModal";
 import { showToast } from "../components/common/ToastContainer";
 import { exportAccounts } from "../services/accountService";
 import { copyToClipboard } from "../utils/clipboard";
@@ -74,6 +77,8 @@ function Accounts() {
     warmUpAccounts,
     warmUpAccount,
     updateAccountLabel,
+    updateAccountGroup,
+    replaceAccountGroup,
     updateAccountPriority,
     updateAccountModelAccess,
     updateAccountProjectId,
@@ -83,6 +88,9 @@ function Accounts() {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<FilterType>('all');
+  const [groupFilterValue, setGroupFilterValue] = useState('all');
+  const [groupEditorAccountIds, setGroupEditorAccountIds] = useState<string[] | null>(null);
+  const [isGroupManagerOpen, setIsGroupManagerOpen] = useState(false);
   const [importProgress, setImportProgress] = useState<{
     current: number;
     total: number;
@@ -197,6 +205,57 @@ function Accounts() {
     } catch (error) {
       showToast(`${t('common.error')}: ${error}`, 'error');
     }
+  };
+
+  const groupOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    accounts.forEach((account) => {
+      const group = account.account_group?.trim();
+      if (group) counts.set(group, (counts.get(group) || 0) + 1);
+    });
+    return Array.from(counts, ([name, count]) => ({ name, count }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [accounts]);
+
+  const groupEditorCurrentGroup = useMemo(() => {
+    if (!groupEditorAccountIds?.length) return undefined;
+    const values = groupEditorAccountIds.map(
+      id => accounts.find(account => account.id === id)?.account_group?.trim() || null,
+    );
+    return values.every(value => value === values[0]) ? values[0] : undefined;
+  }, [accounts, groupEditorAccountIds]);
+
+  const handleSaveGroup = async (group: string | null) => {
+    if (!groupEditorAccountIds?.length) return;
+    await updateAccountGroup(groupEditorAccountIds, group);
+    showToast(
+      group
+        ? t('accounts.groups.assigned', '已将 {{count}} 个账号移入“{{group}}”', { count: groupEditorAccountIds.length, group })
+        : t('accounts.groups.removed', '已将 {{count}} 个账号移出分组', { count: groupEditorAccountIds.length }),
+      'success',
+    );
+  };
+
+  const handleRenameGroup = async (oldGroup: string, newGroup: string) => {
+    const updated = await replaceAccountGroup(oldGroup, newGroup);
+    if (groupFilterValue === `group:${encodeURIComponent(oldGroup)}`) {
+      setGroupFilterValue(`group:${encodeURIComponent(newGroup)}`);
+    }
+    showToast(
+      t('accounts.groups.renamed', '已重命名分组，并更新 {{count}} 个账号', { count: updated }),
+      'success',
+    );
+  };
+
+  const handleDeleteGroup = async (group: string) => {
+    const updated = await replaceAccountGroup(group, null);
+    if (groupFilterValue === `group:${encodeURIComponent(group)}`) {
+      setGroupFilterValue('ungrouped');
+    }
+    showToast(
+      t('accounts.groups.deleted', '已删除分组，{{count}} 个账号已移出', { count: updated }),
+      'success',
+    );
   };
 
   const handleWarmupAll = async () => {
@@ -350,6 +409,7 @@ function Accounts() {
       (a) =>
         a.email.toLowerCase().includes(lowQuery) ||
         (a.name || "").toLowerCase().includes(lowQuery) ||
+        (a.account_group || "").toLowerCase().includes(lowQuery) ||
         (a.custom_label || "").toLowerCase().includes(lowQuery) ||
         parseTags(a.custom_label).some((tag) =>
           tag.toLowerCase().includes(lowQuery)
@@ -372,10 +432,21 @@ function Accounts() {
 
   // 过滤和搜索最终结果
   const filteredAccounts = useMemo(() => {
-    if (filter === "all") return searchedAccounts;
-    if (filter === "abnormal") return searchedAccounts.filter(isAccountAbnormal);
-    return searchedAccounts.filter((a) => getAccountTier(a) === filter);
-  }, [searchedAccounts, filter]);
+    const tierFiltered = filter === "all"
+      ? searchedAccounts
+      : filter === "abnormal"
+        ? searchedAccounts.filter(isAccountAbnormal)
+        : searchedAccounts.filter((a) => getAccountTier(a) === filter);
+
+    if (groupFilterValue === 'all') return tierFiltered;
+    if (groupFilterValue === 'ungrouped') {
+      return tierFiltered.filter(account => !account.account_group?.trim());
+    }
+    const groupName = groupFilterValue.startsWith('group:')
+      ? decodeURIComponent(groupFilterValue.slice(6))
+      : '';
+    return tierFiltered.filter(account => account.account_group === groupName);
+  }, [searchedAccounts, filter, groupFilterValue]);
 
   const hasDedicatedArgonGroup = useMemo(
     () => hasAnyDedicatedArgonQuota(filteredAccounts),
@@ -401,7 +472,7 @@ function Accounts() {
   useEffect(() => {
     setSelectedIds(new Set());
     setCurrentPage(1);
-  }, [filter, searchQuery]);
+  }, [filter, groupFilterValue, searchQuery]);
 
   const handleToggleSelect = (id: string) => {
     const newSet = new Set(selectedIds);
@@ -1202,6 +1273,36 @@ function Accounts() {
           </button>
         </div>
 
+        {/* 账号分组筛选 */}
+        <div className="relative shrink-0">
+          <FolderTree className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-sky-500 pointer-events-none" />
+          <select
+            value={groupFilterValue}
+            onChange={(event) => setGroupFilterValue(event.target.value)}
+            aria-label={t('accounts.groups.filter', '按分组筛选')}
+            className="min-h-[32px] max-w-44 pl-8 pr-7 py-1.5 rounded-lg text-xs font-medium border border-gray-200 dark:border-base-300 bg-white dark:bg-base-100 text-gray-700 dark:text-gray-200 focus:outline-none focus:ring-2 focus:ring-sky-500"
+          >
+            <option value="all">{t('accounts.groups.all', '全部分组')}</option>
+            <option value="ungrouped">
+              {t('accounts.groups.ungrouped', '未分组')} ({accounts.filter(account => !account.account_group?.trim()).length})
+            </option>
+            {groupOptions.map(group => (
+              <option key={group.name} value={`group:${encodeURIComponent(group.name)}`}>
+                {group.name} ({group.count})
+              </option>
+            ))}
+          </select>
+        </div>
+        <button
+          type="button"
+          onClick={() => setIsGroupManagerOpen(true)}
+          className="p-2 rounded-lg border border-gray-200 dark:border-base-300 bg-white dark:bg-base-100 text-gray-500 hover:text-sky-600 hover:border-sky-300 dark:hover:border-sky-700 transition-colors"
+          title={t('accounts.groups.manager_title', '管理账号分组')}
+          aria-label={t('accounts.groups.manager_title', '管理账号分组')}
+        >
+          <FolderTree className="w-4 h-4" />
+        </button>
+
         <div className="flex-1 min-w-[8px]" />
 
         {/* 操作按钮组 */}
@@ -1304,6 +1405,16 @@ function Accounts() {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setGroupEditorAccountIds(Array.from(selectedIds))}
+              className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-base-100 border border-gray-200 dark:border-base-300 hover:border-sky-300 dark:hover:border-sky-700/60 hover:bg-sky-50/50 dark:hover:bg-sky-950/30 text-gray-700 dark:text-gray-200 text-xs font-medium transition-colors flex items-center gap-1.5 shadow-2xs"
+              title={t('accounts.groups.assign_selected', '设置所选账号分组')}
+            >
+              <FolderTree className="w-3.5 h-3.5 text-sky-500" />
+              <span>{t('accounts.groups.group_selected', '设置分组')}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => handleBatchToggleProxy(true)}
@@ -1441,6 +1552,7 @@ function Accounts() {
                 onReorder={reorderAccounts}
                 onWarmup={handleWarmup}
                 onUpdateLabel={handleUpdateLabel}
+                onEditGroup={(id) => setGroupEditorAccountIds([id])}
                 onViewError={(id: string) => setErrorAccountId(id)}
                 sortState={sortState}
                 hasArgonQuotaGroup={hasDedicatedArgonGroup}
@@ -1474,6 +1586,7 @@ function Accounts() {
               }
               onWarmup={handleWarmup}
               onUpdateLabel={handleUpdateLabel}
+              onEditGroup={(id) => setGroupEditorAccountIds([id])}
               onViewError={(id: string) => setErrorAccountId(id)}
             />
           </div>
@@ -1509,6 +1622,21 @@ function Accounts() {
       <DeviceFingerprintDialog
         account={deviceAccount}
         onClose={() => setDeviceAccount(null)}
+      />
+      <AccountGroupEditorModal
+        isOpen={Boolean(groupEditorAccountIds?.length)}
+        accountCount={groupEditorAccountIds?.length || 0}
+        currentGroup={groupEditorCurrentGroup}
+        groups={groupOptions}
+        onClose={() => setGroupEditorAccountIds(null)}
+        onSave={handleSaveGroup}
+      />
+      <AccountGroupManagerModal
+        isOpen={isGroupManagerOpen}
+        groups={groupOptions}
+        onClose={() => setIsGroupManagerOpen(false)}
+        onRename={handleRenameGroup}
+        onDelete={handleDeleteGroup}
       />
 
       <ModalDialog

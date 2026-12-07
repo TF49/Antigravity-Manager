@@ -39,6 +39,8 @@ interface AccountState {
     warmUpAccounts: () => Promise<string>;
     warmUpAccount: (accountId: string) => Promise<string>;
     updateAccountLabel: (accountId: string, label: string) => Promise<void>;
+    updateAccountGroup: (accountIds: string[], group: string | null) => Promise<void>;
+    replaceAccountGroup: (oldGroup: string, newGroup: string | null) => Promise<number>;
     updateAccountPriority: (accountId: string, priority: number, modelPriorities?: ModelPriorities) => Promise<void>;
     updateAccountModelAccess: (accountId: string, modelAccess: ModelAccessRule | null) => Promise<void>;
     updateAccountProjectId: (accountId: string, projectId: string) => Promise<void>;
@@ -538,6 +540,37 @@ export const useAccountStore = create<AccountState>((set, get) => ({
             console.error('[AccountStore] Update label failed:', error);
             throw error;
         }
+    },
+
+    updateAccountGroup: async (accountIds: string[], group: string | null) => {
+        const normalizedGroup = group?.trim() || null;
+        await Promise.all(
+            accountIds.map(accountId => accountService.updateAccountGroup(accountId, normalizedGroup))
+        );
+        const targetIds = new Set(accountIds);
+        set(state => ({
+            accounts: state.accounts.map(account =>
+                targetIds.has(account.id)
+                    ? { ...account, account_group: normalizedGroup || undefined }
+                    : account
+            ),
+            currentAccount: state.currentAccount && targetIds.has(state.currentAccount.id)
+                ? { ...state.currentAccount, account_group: normalizedGroup || undefined }
+                : state.currentAccount,
+        }));
+    },
+
+    replaceAccountGroup: async (oldGroup: string, newGroup: string | null) => {
+        const normalizedGroup = newGroup?.trim() || null;
+        const updated = await accountService.replaceAccountGroup(oldGroup, normalizedGroup);
+        const replaceGroup = (account: Account) => account.account_group === oldGroup
+            ? { ...account, account_group: normalizedGroup || undefined }
+            : account;
+        set(state => ({
+            accounts: state.accounts.map(replaceGroup),
+            currentAccount: state.currentAccount ? replaceGroup(state.currentAccount) : null,
+        }));
+        return updated;
     },
 
     removeForbiddenModel: async (accountId: string, model?: string) => {

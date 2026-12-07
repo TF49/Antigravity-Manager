@@ -1069,6 +1069,8 @@ pub fn run() {
             commands::warm_up_all_accounts,
             commands::warm_up_account,
             commands::update_account_label,
+            commands::update_account_group,
+            commands::replace_account_group,
             commands::update_account_model_access,
             commands::update_account_priority,
             commands::update_account_project_id,

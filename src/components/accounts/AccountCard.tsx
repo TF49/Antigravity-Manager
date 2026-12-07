@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { RefreshCw, Lock, Ban, Diamond, Gem, Zap, Circle, Clock, Tag, Power, MoreHorizontal, BookCopy, Check, Trash2, X, Shield } from 'lucide-react';
+import { RefreshCw, Lock, Ban, Diamond, Gem, Zap, Circle, Clock, Tag, Folder, Power, MoreHorizontal, BookCopy, Check, Trash2, X, Shield } from 'lucide-react';
 import { Account, ActiveClientsStatus, getAccountTier, hasAccountFlagshipCapability, hasCustomModelPriorities } from '../../types/account';
 import { formatAccountPriorityBadge, formatAccountPriorityTooltip } from '../../utils/modelPriority';
 import { cn } from '../../utils/cn';
@@ -40,10 +40,11 @@ interface AccountCardProps {
     onToggleProxy: () => void;
     onWarmup?: () => void;
     onUpdateLabel?: (label: string) => void;
+    onEditGroup?: () => void;
     onViewError: () => void;
 }
 
-function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, activeClients, isRefreshing, isSwitching = false, onSwitch, onRefresh, onViewDetails, onExport, onDelete, onToggleProxy, onViewDevice, onWarmup, onUpdateLabel, onViewError }: AccountCardProps) {
+function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, activeClients, isRefreshing, isSwitching = false, onSwitch, onRefresh, onViewDetails, onExport, onDelete, onToggleProxy, onViewDevice, onWarmup, onUpdateLabel, onEditGroup, onViewError }: AccountCardProps) {
     const { t } = useTranslation();
     const { config } = useConfigStore();
     const { active: isPedalActive, targetAccountIds } = usePedalModeStore();
@@ -292,6 +293,20 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                         ? t('accounts.model_access.badge_allow', '白名单')
                                         : t('accounts.model_access.badge_deny', '黑名单')}
                                 </span>
+                            )}
+                            {account.account_group && (
+                                <button
+                                    type="button"
+                                    onClick={(event) => {
+                                        event.stopPropagation();
+                                        onEditGroup?.();
+                                    }}
+                                    className="inline-flex items-center gap-1 max-w-[150px] px-1.5 py-0.5 rounded-md bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/40 dark:hover:bg-sky-900/50 text-sky-700 dark:text-sky-300 text-[9px] font-bold border border-sky-200/60 dark:border-sky-800/50 transition-colors"
+                                    title={account.account_group}
+                                >
+                                    <Folder className="w-2.5 h-2.5 shrink-0" />
+                                    <span className="truncate">{account.account_group}</span>
+                                </button>
                             )}
                             {/* 订阅类型徽章 */}
                             {(() => {
@@ -582,6 +597,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                 }}
                 onExport={onExport}
                 onUpdateLabel={onUpdateLabel}
+                onOpenGroupEditor={onEditGroup}
                 onDelete={() => {
                     setIsActionsModalOpen(false);
                     onDelete();

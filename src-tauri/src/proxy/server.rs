@@ -282,6 +282,8 @@ struct AccountResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     custom_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     model_access: Option<crate::models::account::ModelAccessRule>,
     is_current: bool,
     disabled: bool,
@@ -394,6 +396,7 @@ fn to_account_response(
         priority: account.priority,
         model_priorities: account.model_priorities.clone(),
         custom_label: account.custom_label.clone(),
+        account_group: account.account_group.clone(),
         model_access: account.model_access.clone(),
         is_current: current_id.as_ref() == Some(&account.id),
         disabled: account.disabled,
@@ -1028,6 +1031,10 @@ impl AxumServer {
             .route("/accounts/batch-import", post(admin_batch_import_accounts))
             .route("/accounts/export", post(admin_export_accounts))
             .route("/accounts/reorder", post(admin_reorder_accounts))
+            .route(
+                "/accounts/groups/replace",
+                post(admin_replace_account_group),
+            )
             .route("/accounts/:accountId/quota", get(admin_fetch_account_quota))
             .route(
                 "/accounts/:accountId/toggle-proxy",
@@ -1058,6 +1065,10 @@ impl AxumServer {
             .route(
                 "/accounts/:accountId/label",
                 post(admin_update_account_label),
+            )
+            .route(
+                "/accounts/:accountId/group",
+                post(admin_update_account_group),
             )
             .route(
                 "/system/data-dir",
@@ -1785,6 +1796,7 @@ async fn admin_list_accounts(
                 priority: acc.priority,
                 model_priorities: acc.model_priorities,
                 custom_label: acc.custom_label,
+                account_group: acc.account_group,
                 model_access: acc.model_access,
                 is_current,
                 disabled: acc.disabled,
@@ -1900,6 +1912,7 @@ async fn admin_get_current_account(
                 priority: acc.priority,
                 model_priorities: acc.model_priorities,
                 custom_label: acc.custom_label,
+                account_group: acc.account_group,
                 model_access: acc.model_access,
                 is_current: true,
                 disabled: acc.disabled,
@@ -4168,6 +4181,20 @@ struct AccountLabelRequest {
     label: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct AccountGroupRequest {
+    #[serde(default)]
+    group: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplaceAccountGroupRequest {
+    #[serde(alias = "oldGroup")]
+    old_group: String,
+    #[serde(default, alias = "newGroup")]
+    new_group: Option<String>,
+}
+
 async fn admin_update_account_project_id(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
@@ -4217,6 +4244,25 @@ async fn admin_update_account_label(
             )
         })?;
     Ok(StatusCode::OK)
+}
+
+async fn admin_update_account_group(
+    Path(account_id): Path<String>,
+    Json(payload): Json<AccountGroupRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    crate::commands::update_account_group(account_id, payload.group)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })))?;
+    Ok(StatusCode::OK)
+}
+
+async fn admin_replace_account_group(
+    Json(payload): Json<ReplaceAccountGroupRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    crate::commands::replace_account_group(payload.old_group, payload.new_group)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })))
 }
 
 async fn admin_toggle_proxy_status(

@@ -23,6 +23,8 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'warm_up_all_accounts': { url: '/api/accounts/warmup', method: 'POST' },
   'warm_up_account': { url: '/api/accounts/:accountId/warmup', method: 'POST' },
   'update_account_label': { url: '/api/accounts/:accountId/label', method: 'POST' },
+  'update_account_group': { url: '/api/accounts/:accountId/group', method: 'POST' },
+  'replace_account_group': { url: '/api/accounts/groups/replace', method: 'POST' },
   'update_account_priority': { url: '/api/accounts/:accountId/priority', method: 'POST' },
   'update_account_project_id': { url: '/api/accounts/:accountId/project-id', method: 'POST' },
   'auto_fetch_account_project_id': { url: '/api/accounts/:accountId/auto-fetch-project-id', method: 'POST' },

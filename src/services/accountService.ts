@@ -316,6 +316,15 @@ export async function updateAccountLabel(accountId: string, label: string): Prom
     return await invoke('update_account_label', { accountId, label });
 }
 
+// 账号分组相关（单选，null 表示移出分组）
+export async function updateAccountGroup(accountId: string, group: string | null): Promise<void> {
+    return await invoke('update_account_group', { accountId, group });
+}
+
+export async function replaceAccountGroup(oldGroup: string, newGroup: string | null): Promise<number> {
+    return await invoke('replace_account_group', { oldGroup, newGroup });
+}
+
 // 账号模型访问规则 (Fixes #4004)
 export async function updateAccountModelAccess(accountId: string, modelAccess: ModelAccessRule | null): Promise<void> {
     return await invoke('update_account_model_access', { accountId, modelAccess });

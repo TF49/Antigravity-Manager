@@ -1805,6 +1805,121 @@ pub async fn update_account_label(account_id: String, label: String) -> Result<(
     Ok(())
 }
 
+pub(crate) fn normalize_and_validate_account_group(
+    raw_group: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(group) = raw_group.map(str::trim).filter(|group| !group.is_empty()) else {
+        return Ok(None);
+    };
+
+    if group.chars().count() > 30 {
+        return Err("分组名称不能超过30个字符".to_string());
+    }
+    if group.chars().any(char::is_control) {
+        return Err("分组名称不能包含控制字符".to_string());
+    }
+
+    Ok(Some(group.to_string()))
+}
+
+fn persist_account_group(
+    account_path: &std::path::Path,
+    normalized_group: Option<&str>,
+) -> Result<(), String> {
+    if !account_path.exists() {
+        return Err(format!("账号文件不存在: {}", account_path.display()));
+    }
+
+    let content =
+        std::fs::read_to_string(account_path).map_err(|e| format!("读取账号文件失败: {}", e))?;
+    let mut account_json: serde_json::Value =
+        serde_json::from_str(&content).map_err(|e| format!("解析账号文件失败: {}", e))?;
+
+    account_json["account_group"] = normalized_group
+        .map(|group| serde_json::Value::String(group.to_string()))
+        .unwrap_or(serde_json::Value::Null);
+
+    let json_str = serde_json::to_string_pretty(&account_json)
+        .map_err(|e| format!("序列化账号数据失败: {}", e))?;
+    std::fs::write(account_path, json_str).map_err(|e| format!("写入账号文件失败: {}", e))
+}
+
+/// 更新账号分组。分组与多值标签独立，每个账号最多属于一个分组。
+#[tauri::command]
+pub async fn update_account_group(account_id: String, group: Option<String>) -> Result<(), String> {
+    let normalized = normalize_and_validate_account_group(group.as_deref())?;
+    let account_path = modules::account::get_data_dir()?
+        .join("accounts")
+        .join(format!("{}.json", account_id));
+
+    persist_account_group(&account_path, normalized.as_deref())?;
+    modules::logger::log_info(&format!(
+        "账号分组已更新: {} ({})",
+        account_id,
+        normalized.as_deref().unwrap_or("未分组")
+    ));
+    Ok(())
+}
+
+/// 全局重命名或删除分组。`new_group = None` 时会将该分组下的账号全部移出。
+#[tauri::command]
+pub async fn replace_account_group(
+    old_group: String,
+    new_group: Option<String>,
+) -> Result<usize, String> {
+    let old_group = normalize_and_validate_account_group(Some(&old_group))?
+        .ok_or_else(|| "原分组名称不能为空".to_string())?;
+    let new_group = normalize_and_validate_account_group(new_group.as_deref())?;
+    if new_group.as_deref() == Some(old_group.as_str()) {
+        return Ok(0);
+    }
+
+    let accounts_dir = modules::account::get_data_dir()?.join("accounts");
+    let entries =
+        std::fs::read_dir(&accounts_dir).map_err(|e| format!("读取账号目录失败: {}", e))?;
+    let mut pending_writes = Vec::new();
+
+    // 先完成所有读取、解析和序列化，避免验证失败后出现半更新状态。
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("读取账号目录项失败: {}", e))?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let content =
+            std::fs::read_to_string(&path).map_err(|e| format!("读取账号文件失败: {}", e))?;
+        let mut account_json: serde_json::Value =
+            serde_json::from_str(&content).map_err(|e| format!("解析账号文件失败: {}", e))?;
+        if account_json
+            .get("account_group")
+            .and_then(|value| value.as_str())
+            != Some(old_group.as_str())
+        {
+            continue;
+        }
+        account_json["account_group"] = new_group
+            .as_ref()
+            .map(|group| serde_json::Value::String(group.clone()))
+            .unwrap_or(serde_json::Value::Null);
+        let serialized = serde_json::to_string_pretty(&account_json)
+            .map_err(|e| format!("序列化账号数据失败: {}", e))?;
+        pending_writes.push((path, serialized));
+    }
+
+    let updated = pending_writes.len();
+    for (path, serialized) in pending_writes {
+        std::fs::write(&path, serialized)
+            .map_err(|e| format!("写入账号文件失败 {}: {}", path.display(), e))?;
+    }
+    modules::logger::log_info(&format!(
+        "账号分组批量替换: {} -> {} ({}个账号)",
+        old_group,
+        new_group.as_deref().unwrap_or("未分组"),
+        updated
+    ));
+    Ok(updated)
+}
+
 /// 更新账号模型访问规则 (Fixes #4004)
 #[tauri::command]
 pub async fn update_account_model_access(
@@ -2167,5 +2282,49 @@ mod label_validation_tests {
     fn rejects_single_tag_over_15_chars_and_over_8_tags() {
         assert!(normalize_and_validate_account_label("1234567890123456").is_err());
         assert!(normalize_and_validate_account_label("t1,t2,t3,t4,t5,t6,t7,t8,t9").is_err());
+    }
+}
+
+#[cfg(test)]
+mod account_group_tests {
+    use super::{normalize_and_validate_account_group, persist_account_group};
+
+    #[test]
+    fn validates_and_normalizes_account_group() {
+        assert_eq!(normalize_and_validate_account_group(None).unwrap(), None);
+        assert_eq!(
+            normalize_and_validate_account_group(Some("  ")).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_and_validate_account_group(Some("  主力账号  ")).unwrap(),
+            Some("主力账号".to_string())
+        );
+        assert!(normalize_and_validate_account_group(Some(&"a".repeat(31))).is_err());
+        assert!(normalize_and_validate_account_group(Some("bad\ngroup")).is_err());
+    }
+
+    #[test]
+    fn persists_and_clears_group_without_touching_existing_account_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let account_path = dir.path().join("account.json");
+        std::fs::write(
+            &account_path,
+            r#"{"id":"account-1","email":"one@example.com","custom_label":"主力,高配"}"#,
+        )
+        .unwrap();
+
+        persist_account_group(&account_path, Some("生产环境")).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&account_path).unwrap()).unwrap();
+        assert_eq!(saved["account_group"], "生产环境");
+        assert_eq!(saved["custom_label"], "主力,高配");
+        assert_eq!(saved["email"], "one@example.com");
+
+        persist_account_group(&account_path, None).unwrap();
+        let cleared: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&account_path).unwrap()).unwrap();
+        assert!(cleared["account_group"].is_null());
+        assert_eq!(cleared["custom_label"], "主力,高配");
     }
 }
