@@ -45,10 +45,12 @@ export default function SelectionCheckbox({
                 checked={checked}
                 disabled={disabled}
                 onChange={onChange}
+                onClick={(e) => e.stopPropagation()}
                 aria-label={ariaLabel}
-                className="sr-only peer top-0 left-0"
+                className="peer absolute inset-0 m-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
             />
             <span
+                aria-hidden="true"
                 className={cn(
                     'w-4 h-4 rounded-[5px] border flex items-center justify-center transition-all',
                     'peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500/60 peer-focus-visible:ring-offset-1 dark:peer-focus-visible:ring-offset-base-100',

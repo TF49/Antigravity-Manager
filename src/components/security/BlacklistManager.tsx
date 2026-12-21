@@ -130,7 +130,9 @@ export const BlacklistManager: React.FC<Props> = ({ refreshKey }) => {
                                 <h3 className="font-mono font-bold text-lg">{entry.ip_pattern}</h3>
                                 <button
                                     onClick={() => handleRemove(entry.ip_pattern)}
-                                    className="btn btn-ghost btn-xs text-red-500 opacity-0 group-hover:opacity-100 transition-opacity"
+                                    className="btn btn-ghost btn-xs text-red-500 opacity-70 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+                                    title={t('common.delete', 'Delete')}
+                                    aria-label={`${t('common.delete', 'Delete')} ${entry.ip_pattern}`}
                                 >
                                     <Trash2 size={14} />
                                 </button>
@@ -164,7 +166,11 @@ export const BlacklistManager: React.FC<Props> = ({ refreshKey }) => {
                     <div className="bg-white dark:bg-base-100 rounded-lg shadow-xl w-full max-w-md p-6">
                         <div className="flex justify-between items-center mb-4">
                             <h3 className="text-lg font-bold">{t('security.blacklist.add_title')}</h3>
-                            <button onClick={() => setIsAddOpen(false)} className="btn btn-ghost btn-sm btn-circle">
+                            <button
+                                onClick={() => setIsAddOpen(false)}
+                                className="btn btn-ghost btn-sm btn-circle"
+                                aria-label={t('common.close', 'Close')}
+                            >
                                 <X size={18} />
                             </button>
                         </div>

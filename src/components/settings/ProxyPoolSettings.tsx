@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { request } from '../../utils/request';
 import { showToast } from '../common/ToastContainer';
+import ModalDialog from '../common/ModalDialog';
 import { Plus, Network, Upload, RefreshCw, Link2, SlidersHorizontal, Trash2, Power } from 'lucide-react';
 import { ProxyPoolConfig, ProxyEntry } from '../../types/config';
 import ProxyList from './proxy/ProxyList';
@@ -10,7 +11,6 @@ import BatchImportModal from './proxy/BatchImportModal';
 import ProxyBindingManager from './proxy/ProxyBindingManager';
 import ProxyLaneSponsorBanner from './proxy/ProxyLaneSponsorBanner';
 import { useAccountStore } from '../../stores/useAccountStore';
-import ModalDialog from '../common/ModalDialog';
 
 interface ProxyPoolSettingsProps {
     config: ProxyPoolConfig;
@@ -24,9 +24,9 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
     const [isBatchImportOpen, setIsBatchImportOpen] = useState(false);
     const [isBindingManagerOpen, setIsBindingManagerOpen] = useState(false);
     const [isTesting, setIsTesting] = useState(false);
+    const [isConfirmBatchDeleteOpen, setIsConfirmBatchDeleteOpen] = useState(false);
     const [accountBindings, setAccountBindings] = useState<Record<string, string>>({});
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-    const [isBatchDeleteConfirmOpen, setIsBatchDeleteConfirmOpen] = useState(false);
     const configRef = useRef(config);
     configRef.current = config;
     const onChangeRef = useRef(onChange);
@@ -131,11 +131,12 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
 
     const handleBatchDelete = () => {
         if (selectedIds.size === 0) return;
-        setIsBatchDeleteConfirmOpen(true);
+        setIsConfirmBatchDeleteOpen(true);
     };
 
-    const executeBatchDelete = () => {
-        setIsBatchDeleteConfirmOpen(false);
+    const confirmBatchDelete = () => {
+        setIsConfirmBatchDeleteOpen(false);
+        if (selectedIds.size === 0) return;
         const newProxies = safeConfig.proxies.filter(p => !selectedIds.has(p.id));
         onChange({ ...safeConfig, proxies: newProxies });
         setSelectedIds(new Set());
@@ -217,9 +218,10 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
                         <div className="flex items-center gap-2 group">
                             <SlidersHorizontal size={12} className="text-gray-400 group-hover:text-blue-500 transition-colors" />
                             <select
+                                aria-label={t('settings.proxy_pool.strategy_label', 'Proxy routing strategy')}
                                 value={safeConfig.strategy}
                                 onChange={e => onChange({ ...safeConfig, strategy: e.target.value as any })}
-                                className="text-[10px] bg-transparent border-none p-0 pr-6 focus:ring-0 font-black uppercase tracking-tight text-gray-700 dark:text-gray-300 cursor-pointer hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                                className="text-[10px] leading-tight bg-transparent border-none py-1 pl-1 pr-3 focus:ring-0 focus:outline-none font-black uppercase tracking-tight text-gray-700 dark:text-gray-300 cursor-pointer hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
                             >
                                 <option value="priority">{t('settings.proxy_pool.strategy_priority', 'Priority')}</option>
                                 <option value="round_robin">{t('settings.proxy_pool.strategy_round_robin', 'Round Robin')}</option>
@@ -282,6 +284,7 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
                                     onClick={() => handleBatchToggleEnabled(true)}
                                     className="p-1.5 text-blue-600 hover:bg-white dark:hover:bg-blue-800 rounded-lg transition-all shadow-sm hover:shadow active:scale-90"
                                     title={t('common.enable', 'Enable')}
+                                    aria-label={t('common.enable', 'Enable')}
                                 >
                                     <Power size={14} />
                                 </button>
@@ -289,6 +292,7 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
                                     onClick={() => handleBatchToggleEnabled(false)}
                                     className="p-1.5 text-gray-400 hover:bg-white dark:hover:bg-gray-800 rounded-lg transition-all shadow-sm hover:shadow active:scale-90"
                                     title={t('common.disable', 'Disable')}
+                                    aria-label={t('common.disable', 'Disable')}
                                 >
                                     <Power size={14} className="opacity-50" />
                                 </button>
@@ -296,6 +300,7 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
                                     onClick={handleBatchDelete}
                                     className="p-1.5 text-rose-500 hover:bg-white dark:hover:bg-rose-900/40 rounded-lg transition-all shadow-sm hover:shadow active:scale-90"
                                     title={t('common.delete', 'Delete')}
+                                    aria-label={t('common.delete', 'Delete')}
                                 >
                                     <Trash2 size={14} />
                                 </button>
@@ -316,6 +321,7 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
                                     disabled={isTesting}
                                     className={`p-2 text-gray-400 hover:text-emerald-500 hover:bg-white dark:hover:bg-gray-800 rounded-lg transition-all ${isTesting ? 'animate-spin opacity-50' : 'active:scale-90'}`}
                                     title={t('settings.proxy_pool.test_all', 'Test All')}
+                                    aria-label={t('settings.proxy_pool.test_all', 'Test All')}
                                 >
                                     <RefreshCw size={14} />
                                 </button>
@@ -323,6 +329,7 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
                                     onClick={() => setIsBindingManagerOpen(true)}
                                     className="p-2 text-gray-400 hover:text-indigo-500 hover:bg-white dark:hover:bg-gray-800 rounded-lg transition-all active:scale-90"
                                     title={t('settings.proxy_pool.binding_manager', 'Manage Bindings')}
+                                    aria-label={t('settings.proxy_pool.binding_manager', 'Manage Bindings')}
                                 >
                                     <Link2 size={14} />
                                 </button>
@@ -397,14 +404,15 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
             )}
 
             <ModalDialog
-                isOpen={isBatchDeleteConfirmOpen}
-                title={t('common.delete', 'Delete')}
+                isOpen={isConfirmBatchDeleteOpen}
+                title={t('common.confirm', 'Confirm Delete')}
                 message={t('settings.proxy_pool.confirm_batch_delete', 'Are you sure you want to delete selected proxies?')}
                 type="confirm"
                 confirmText={t('common.delete', 'Delete')}
+                cancelText={t('common.cancel', 'Cancel')}
                 isDestructive={true}
-                onConfirm={executeBatchDelete}
-                onCancel={() => setIsBatchDeleteConfirmOpen(false)}
+                onConfirm={confirmBatchDelete}
+                onCancel={() => setIsConfirmBatchDeleteOpen(false)}
             />
         </div>
     );

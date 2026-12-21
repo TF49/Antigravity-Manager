@@ -202,13 +202,13 @@ export default function ThinkingBudget({
     const [isSaved, setIsSaved] = useState(false);
     const [isClearingThinking, setIsClearingThinking] = useState(false);
     const [showClearThinkingConfirm, setShowClearThinkingConfirm] = useState(false);
+    const [showClearSignatureConfirm, setShowClearSignatureConfirm] = useState(false);
     const [signatureCacheStats, setSignatureCacheStats] = useState<{
         profile?: { name?: string; l1_limit?: number; read_pool_size?: number; retention_days?: number; total_memory_mb?: number; cores?: number };
         stats?: { l1_entries?: number; l1_hits?: number; l2_hits?: number; misses?: number; saves_dropped?: number; pending_deletes?: number; batch_calls?: number };
         thinking?: { sessions?: number; memory_turns?: number; memory_bytes?: number };
     } | null>(null);
     const [isClearingSignatureCache, setIsClearingSignatureCache] = useState(false);
-    const [showClearSignatureConfirm, setShowClearSignatureConfirm] = useState(false);
 
     const loadSignatureCacheStats = async () => {
         try {
@@ -1017,15 +1017,16 @@ export default function ThinkingBudget({
 
             <ModalDialog
                 isOpen={showClearSignatureConfirm}
-                title={t("proxy.config.thinking_budget.clear_signature_btn", {
-                    defaultValue: "清空签名缓存",
+                title={t("proxy.config.thinking_budget.clear_signature_confirm_title", {
+                    defaultValue: "Clear Signature Cache?",
                 })}
                 message={t("proxy.config.thinking_budget.clear_signature_confirm", {
-                    defaultValue: "确定清空工具签名缓存吗？不会影响请求日志与思考块。",
+                    defaultValue: "Clear tool signature cache? This will not affect request logs or thinking blocks.",
                 })}
                 type="confirm"
-                confirmText={t("common.confirm", "确认")}
                 isDestructive={true}
+                confirmText={t("common.confirm", { defaultValue: "Confirm" })}
+                cancelText={t("common.cancel", { defaultValue: "Cancel" })}
                 onConfirm={() => void executeClearSignatureCache()}
                 onCancel={() => setShowClearSignatureConfirm(false)}
             />

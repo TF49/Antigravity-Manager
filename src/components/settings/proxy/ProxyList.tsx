@@ -21,7 +21,7 @@ export default function ProxyList({ proxies, onUpdate, accountBindings, accounts
     const { t } = useTranslation();
     const [editingProxy, setEditingProxy] = useState<ProxyEntry | undefined>(undefined);
     const [isEditModalOpen, setIsEditModalOpen] = useState(false);
-    const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+    const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
 
     const handleEdit = (proxy: ProxyEntry) => {
         setEditingProxy(proxy);
@@ -29,13 +29,13 @@ export default function ProxyList({ proxies, onUpdate, accountBindings, accounts
     };
 
     const handleDelete = (id: string) => {
-        setDeleteConfirmId(id);
+        setDeleteTargetId(id);
     };
 
-    const executeDelete = () => {
-        if (!deleteConfirmId) return;
-        onUpdate(proxies.filter(p => p.id !== deleteConfirmId));
-        setDeleteConfirmId(null);
+    const confirmDelete = () => {
+        if (!deleteTargetId) return;
+        onUpdate(proxies.filter(p => p.id !== deleteTargetId));
+        setDeleteTargetId(null);
     };
 
     const handleSaveProxy = (entry: ProxyEntry) => {
@@ -240,16 +240,20 @@ export default function ProxyList({ proxies, onUpdate, accountBindings, accounts
                                                 <Power size={14} />
                                             </button>
                                             <button
+                                                type="button"
                                                 onClick={() => handleEdit(proxy)}
                                                 className="p-1.5 text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
                                                 title={t('common.edit', 'Edit')}
+                                                aria-label={t('common.edit', 'Edit')}
                                             >
                                                 <Edit2 size={14} />
                                             </button>
                                             <button
+                                                type="button"
                                                 onClick={() => handleDelete(proxy.id)}
                                                 className="p-1.5 text-gray-400 hover:text-red-600 dark:hover:text-red-400 transition-colors"
                                                 title={t('common.delete', 'Delete')}
+                                                aria-label={t('common.delete', 'Delete')}
                                             >
                                                 <Trash2 size={14} />
                                             </button>
@@ -273,14 +277,15 @@ export default function ProxyList({ proxies, onUpdate, accountBindings, accounts
             )}
 
             <ModalDialog
-                isOpen={deleteConfirmId !== null}
+                isOpen={deleteTargetId !== null}
                 title={t('common.delete', 'Delete')}
                 message={t('settings.proxy_pool.confirm_delete', 'Are you sure you want to delete this proxy?')}
                 type="confirm"
-                confirmText={t('common.delete', 'Delete')}
                 isDestructive={true}
-                onConfirm={executeDelete}
-                onCancel={() => setDeleteConfirmId(null)}
+                confirmText={t('common.delete', 'Delete')}
+                cancelText={t('common.cancel', 'Cancel')}
+                onConfirm={confirmDelete}
+                onCancel={() => setDeleteTargetId(null)}
             />
         </div>
     );
