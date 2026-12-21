@@ -1822,10 +1822,10 @@ pub(crate) fn normalize_and_validate_account_group(
     Ok(Some(group.to_string()))
 }
 
-fn persist_account_group(
+fn serialize_account_with_group(
     account_path: &std::path::Path,
     normalized_group: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if !account_path.exists() {
         return Err(format!("账号文件不存在: {}", account_path.display()));
     }
@@ -1839,20 +1839,78 @@ fn persist_account_group(
         .map(|group| serde_json::Value::String(group.to_string()))
         .unwrap_or(serde_json::Value::Null);
 
-    let json_str = serde_json::to_string_pretty(&account_json)
-        .map_err(|e| format!("序列化账号数据失败: {}", e))?;
-    std::fs::write(account_path, json_str).map_err(|e| format!("写入账号文件失败: {}", e))
+    serde_json::to_string_pretty(&account_json).map_err(|e| format!("序列化账号数据失败: {}", e))
+}
+
+#[cfg(test)]
+fn persist_account_group(
+    account_path: &std::path::Path,
+    normalized_group: Option<&str>,
+) -> Result<(), String> {
+    let json_str = serialize_account_with_group(account_path, normalized_group)?;
+    crate::utils::fs::write_atomic(account_path, json_str.as_bytes())
+        .map_err(|e| format!("写入账号文件失败: {}", e))
+}
+
+pub(crate) fn batch_persist_account_group(
+    accounts_dir: &std::path::Path,
+    account_ids: &[String],
+    raw_group: Option<&str>,
+) -> Result<usize, String> {
+    let normalized = normalize_and_validate_account_group(raw_group)?;
+    let mut unique_ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in account_ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            unique_ids.push(trimmed.to_string());
+        }
+    }
+    if unique_ids.is_empty() {
+        return Ok(0);
+    }
+
+    // Validate every target file before writing any of them.
+    let mut pending = Vec::with_capacity(unique_ids.len());
+    for id in &unique_ids {
+        let account_path = accounts_dir.join(format!("{}.json", id));
+        let lock = modules::account::get_account_lock(id);
+        let _guard = lock
+            .lock()
+            .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
+        let serialized = serialize_account_with_group(&account_path, normalized.as_deref())?;
+        pending.push((id.clone(), account_path, serialized));
+    }
+
+    let updated = pending.len();
+    let mut sidecar_updates = Vec::with_capacity(updated);
+    for (id, account_path, serialized) in pending {
+        let lock = modules::account::get_account_lock(&id);
+        let _guard = lock
+            .lock()
+            .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
+        crate::utils::fs::write_atomic(&account_path, serialized.as_bytes())
+            .map_err(|e| format!("写入账号文件失败 {}: {}", account_path.display(), e))?;
+        sidecar_updates.push((id, normalized.clone()));
+    }
+
+    modules::account::sync_account_groups_for_accounts_dir(accounts_dir, &sidecar_updates)?;
+    Ok(updated)
 }
 
 /// 更新账号分组。分组与多值标签独立，每个账号最多属于一个分组。
 #[tauri::command]
 pub async fn update_account_group(account_id: String, group: Option<String>) -> Result<(), String> {
+    if account_id.trim().is_empty() {
+        return Err("账号 ID 不能为空".to_string());
+    }
+    let accounts_dir = modules::account::get_accounts_dir()?;
     let normalized = normalize_and_validate_account_group(group.as_deref())?;
-    let account_path = modules::account::get_data_dir()?
-        .join("accounts")
-        .join(format!("{}.json", account_id));
-
-    persist_account_group(&account_path, normalized.as_deref())?;
+    batch_persist_account_group(
+        &accounts_dir,
+        std::slice::from_ref(&account_id),
+        normalized.as_deref(),
+    )?;
     modules::logger::log_info(&format!(
         "账号分组已更新: {} ({})",
         account_id,
@@ -1861,23 +1919,46 @@ pub async fn update_account_group(account_id: String, group: Option<String>) -> 
     Ok(())
 }
 
-/// 全局重命名或删除分组。`new_group = None` 时会将该分组下的账号全部移出。
+/// 批量更新多个账号的分组。
 #[tauri::command]
-pub async fn replace_account_group(
-    old_group: String,
-    new_group: Option<String>,
+pub async fn batch_update_account_group(
+    account_ids: Vec<String>,
+    group: Option<String>,
 ) -> Result<usize, String> {
-    let old_group = normalize_and_validate_account_group(Some(&old_group))?
+    let accounts_dir = modules::account::get_accounts_dir()?;
+    let normalized = normalize_and_validate_account_group(group.as_deref())?;
+    let display_group = normalized.clone().unwrap_or_else(|| "未分组".to_string());
+    let updated = tokio::task::spawn_blocking(move || {
+        batch_persist_account_group(&accounts_dir, &account_ids, normalized.as_deref())
+    })
+    .await
+    .map_err(|e| format!("批量更新分组任务异常: {}", e))??;
+
+    modules::logger::log_info(&format!(
+        "账号分组批量更新: {} 个账号 -> {}",
+        updated, display_group
+    ));
+    Ok(updated)
+}
+
+pub(crate) fn replace_account_group_in_dir(
+    accounts_dir: &std::path::Path,
+    old_group: &str,
+    new_group: Option<&str>,
+) -> Result<usize, String> {
+    let old_group = normalize_and_validate_account_group(Some(old_group))?
         .ok_or_else(|| "原分组名称不能为空".to_string())?;
-    let new_group = normalize_and_validate_account_group(new_group.as_deref())?;
+    let new_group = normalize_and_validate_account_group(new_group)?;
     if new_group.as_deref() == Some(old_group.as_str()) {
         return Ok(0);
     }
 
-    let accounts_dir = modules::account::get_data_dir()?.join("accounts");
+    let sidecar_groups = modules::account::get_all_persisted_account_groups_for_accounts_dir(accounts_dir);
     let entries =
-        std::fs::read_dir(&accounts_dir).map_err(|e| format!("读取账号目录失败: {}", e))?;
+        std::fs::read_dir(accounts_dir).map_err(|e| format!("读取账号目录失败: {}", e))?;
     let mut pending_writes = Vec::new();
+    let mut sidecar_updates = Vec::new();
+    let mut matched_ids = std::collections::HashSet::new();
 
     // 先完成所有读取、解析和序列化，避免验证失败后出现半更新状态。
     for entry in entries {
@@ -1886,15 +1967,35 @@ pub async fn replace_account_group(
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
+        let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        if file_stem == "account_groups" {
+            continue;
+        }
+        let lock = modules::account::get_account_lock(&file_stem);
+        let _guard = lock
+            .lock()
+            .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
         let content =
             std::fs::read_to_string(&path).map_err(|e| format!("读取账号文件失败: {}", e))?;
         let mut account_json: serde_json::Value =
             serde_json::from_str(&content).map_err(|e| format!("解析账号文件失败: {}", e))?;
-        if account_json
+        let account_id = account_json
+            .get("id")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| file_stem.clone());
+        let json_matches = account_json
             .get("account_group")
             .and_then(|value| value.as_str())
-            != Some(old_group.as_str())
-        {
+            .map(str::trim)
+            == Some(old_group.as_str());
+        let sidecar_matches = sidecar_groups
+            .get(&account_id)
+            .map(String::as_str)
+            == Some(old_group.as_str());
+        if !json_matches && !sidecar_matches {
             continue;
         }
         account_json["account_group"] = new_group
@@ -1903,18 +2004,58 @@ pub async fn replace_account_group(
             .unwrap_or(serde_json::Value::Null);
         let serialized = serde_json::to_string_pretty(&account_json)
             .map_err(|e| format!("序列化账号数据失败: {}", e))?;
-        pending_writes.push((path, serialized));
+        matched_ids.insert(account_id.clone());
+        sidecar_updates.push((account_id, new_group.clone()));
+        pending_writes.push((file_stem, path, serialized));
+    }
+
+    // 同步处理旁路文件中存在但对应 JSON 已不存在的残留 ID。
+    for (id, group) in sidecar_groups {
+        if group == old_group && !matched_ids.contains(&id) {
+            sidecar_updates.push((id, new_group.clone()));
+        }
     }
 
     let updated = pending_writes.len();
-    for (path, serialized) in pending_writes {
-        std::fs::write(&path, serialized)
+    for (file_stem, path, serialized) in pending_writes {
+        let lock = modules::account::get_account_lock(&file_stem);
+        let _guard = lock
+            .lock()
+            .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
+        crate::utils::fs::write_atomic(&path, serialized.as_bytes())
             .map_err(|e| format!("写入账号文件失败 {}: {}", path.display(), e))?;
     }
+
+    modules::account::sync_account_groups_for_accounts_dir(accounts_dir, &sidecar_updates)?;
+    Ok(updated)
+}
+
+/// 全局重命名或删除分组。`new_group = None` 时会将该分组下的账号全部移出。
+#[tauri::command]
+pub async fn replace_account_group(
+    old_group: String,
+    new_group: Option<String>,
+) -> Result<usize, String> {
+    let old_display = normalize_and_validate_account_group(Some(&old_group))?
+        .ok_or_else(|| "原分组名称不能为空".to_string())?;
+    let new_normalized = normalize_and_validate_account_group(new_group.as_deref())?;
+    if new_normalized.as_deref() == Some(old_display.as_str()) {
+        return Ok(0);
+    }
+
+    let accounts_dir = modules::account::get_accounts_dir()?;
+    let old_clone = old_display.clone();
+    let new_clone = new_normalized.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        replace_account_group_in_dir(&accounts_dir, &old_clone, new_clone.as_deref())
+    })
+    .await
+    .map_err(|e| format!("替换分组任务异常: {}", e))??;
+
     modules::logger::log_info(&format!(
         "账号分组批量替换: {} -> {} ({}个账号)",
-        old_group,
-        new_group.as_deref().unwrap_or("未分组"),
+        old_display,
+        new_normalized.as_deref().unwrap_or("未分组"),
         updated
     ));
     Ok(updated)
@@ -2287,7 +2428,9 @@ mod label_validation_tests {
 
 #[cfg(test)]
 mod account_group_tests {
-    use super::{normalize_and_validate_account_group, persist_account_group};
+    use super::{
+        batch_persist_account_group, normalize_and_validate_account_group, persist_account_group,
+    };
 
     #[test]
     fn validates_and_normalizes_account_group() {
@@ -2326,5 +2469,134 @@ mod account_group_tests {
             serde_json::from_str(&std::fs::read_to_string(&account_path).unwrap()).unwrap();
         assert!(cleared["account_group"].is_null());
         assert_eq!(cleared["custom_label"], "主力,高配");
+    }
+
+    #[test]
+    fn batch_persists_group_atomically_and_preserves_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let acc1 = dir.path().join("acc-1.json");
+        let acc2 = dir.path().join("acc-2.json");
+        std::fs::write(
+            &acc1,
+            r#"{"id":"acc-1","email":"one@example.com","custom_label":"VIP"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &acc2,
+            r#"{"id":"acc-2","email":"two@example.com","account_group":"旧分组"}"#,
+        )
+        .unwrap();
+
+        let updated = batch_persist_account_group(
+            dir.path(),
+            &[
+                "acc-1".to_string(),
+                "acc-2".to_string(),
+                "acc-1".to_string(),
+            ],
+            Some("  主力组  "),
+        )
+        .unwrap();
+        assert_eq!(updated, 2);
+
+        let v1: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&acc1).unwrap()).unwrap();
+        let v2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&acc2).unwrap()).unwrap();
+        assert_eq!(v1["account_group"], "主力组");
+        assert_eq!(v1["custom_label"], "VIP");
+        assert_eq!(v2["account_group"], "主力组");
+
+        // Missing ID must fail without partially clearing existing files.
+        let err = batch_persist_account_group(
+            dir.path(),
+            &["acc-1".to_string(), "missing-id".to_string()],
+            None,
+        );
+        assert!(err.is_err());
+        let after_err: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&acc1).unwrap()).unwrap();
+        assert_eq!(after_err["account_group"], "主力组");
+
+        // Clearing group in batch works cleanly.
+        let cleared_count = batch_persist_account_group(
+            dir.path(),
+            &["acc-1".to_string(), "acc-2".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(cleared_count, 2);
+        let c1: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&acc1).unwrap()).unwrap();
+        let c2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&acc2).unwrap()).unwrap();
+        assert!(c1["account_group"].is_null());
+        assert!(c2["account_group"].is_null());
+        assert_eq!(c1["custom_label"], "VIP");
+    }
+
+    #[test]
+    fn sidecar_restores_and_replaces_group_even_after_official_build_strips_field() {
+        let root = tempfile::tempdir().unwrap();
+        let accounts_dir = root.path().join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let acc_path = accounts_dir.join("acc-compat.json");
+        std::fs::write(
+            &acc_path,
+            r#"{"id":"acc-compat","email":"compat@example.com"}"#,
+        )
+        .unwrap();
+
+        // Assign group -> writes both account JSON and sidecar account_groups.json.
+        batch_persist_account_group(
+            &accounts_dir,
+            &["acc-compat".to_string()],
+            Some("主力组"),
+        )
+        .unwrap();
+
+        let sidecar_path = root.path().join("account_groups.json");
+        assert!(sidecar_path.exists());
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+        assert_eq!(sidecar["groups"]["acc-compat"], "主力组");
+
+        // Simulate official build stripping account_group from accounts/acc-compat.json.
+        std::fs::write(
+            &acc_path,
+            r#"{"id":"acc-compat","email":"compat@example.com","future_official_flag":true}"#,
+        )
+        .unwrap();
+
+        // Replacing group still finds acc-compat via sidecar and heals the account JSON.
+        let replaced = super::replace_account_group_in_dir(
+            &accounts_dir,
+            "主力组",
+            Some("主力重命名"),
+        )
+        .unwrap();
+        assert_eq!(replaced, 1);
+
+        let updated_acc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&acc_path).unwrap()).unwrap();
+        assert_eq!(updated_acc["account_group"], "主力重命名");
+        assert_eq!(updated_acc["future_official_flag"], true);
+
+        let updated_sidecar: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+        assert_eq!(updated_sidecar["groups"]["acc-compat"], "主力重命名");
+
+        // Deleting group clears both account JSON and sidecar.
+        let deleted = super::replace_account_group_in_dir(&accounts_dir, "主力重命名", None)
+            .unwrap();
+        assert_eq!(deleted, 1);
+
+        let cleared_acc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&acc_path).unwrap()).unwrap();
+        assert!(cleared_acc["account_group"].is_null());
+
+        let cleared_sidecar: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+        assert!(cleared_sidecar["groups"].get("acc-compat").is_none());
     }
 }

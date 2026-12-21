@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, CheckCircle, XCircle, Info } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { isMac, isTauri } from '../../utils/env';
 
 export type ModalType = 'confirm' | 'success' | 'error' | 'info';
 
@@ -32,7 +34,8 @@ export default function ModalDialog({
     isLoading = false
 }: ModalDialogProps) {
     const { t } = useTranslation();
-    const dialogRef = useRef<HTMLDialogElement>(null);
+    const cancelBtnRef = useRef<HTMLButtonElement>(null);
+    const confirmBtnRef = useRef<HTMLButtonElement>(null);
     const titleId = useId();
     const messageId = useId();
     const finalConfirmText = confirmText || t('common.confirm');
@@ -40,15 +43,24 @@ export default function ModalDialog({
     const showCancel = type === 'confirm' && Boolean(onCancel);
 
     useEffect(() => {
-        const dialog = dialogRef.current;
-        if (!dialog) return;
+        if (!isOpen) return;
 
-        if (isOpen && !dialog.open) {
-            dialog.showModal();
-        } else if (!isOpen && dialog.open) {
-            dialog.close();
-        }
-    }, [isOpen]);
+        const targetBtn = isDestructive && showCancel ? cancelBtnRef.current : confirmBtnRef.current;
+        targetBtn?.focus();
+
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.key === 'Escape' && !isLoading) {
+                if (showCancel) {
+                    onCancel?.();
+                } else {
+                    onConfirm();
+                }
+            }
+        };
+
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [isOpen, isDestructive, showCancel, isLoading, onCancel, onConfirm]);
 
     if (!isOpen) return null;
 
@@ -77,28 +89,19 @@ export default function ModalDialog({
         }
     };
 
-    return (
-        <dialog
-            ref={dialogRef}
+    const modalNode = (
+        <div
+            role="dialog"
+            aria-modal="true"
             aria-labelledby={titleId}
             aria-describedby={!children && message ? messageId : undefined}
-            onCancel={(event) => {
-                event.preventDefault();
-                if (!isLoading && showCancel) {
-                    onCancel?.();
-                }
-            }}
-            onClick={(event) => {
-                if (event.target === dialogRef.current && showCancel && !isLoading) {
-                    onCancel?.();
-                }
-            }}
-            className="modal modal-open z-[100] bg-transparent p-0 m-0 max-w-none max-h-none w-screen h-screen backdrop:bg-black/40 backdrop:backdrop-blur-sm"
+            className="modal modal-open z-[120]"
         >
-            {/* Draggable Top Region */}
-            <div data-tauri-drag-region className="fixed top-0 inset-x-0 h-8 z-[110]" />
+            {isTauri() && isMac() && (
+                <div data-tauri-drag-region className="fixed top-0 inset-x-0 h-8 z-[130]" />
+            )}
 
-            <div className="modal-box relative max-w-sm bg-white dark:bg-base-100 shadow-2xl rounded-2xl p-0 overflow-hidden transform transition-all animate-in fade-in zoom-in-95 duration-200">
+            <div className="modal-box relative max-w-sm bg-white dark:bg-base-100 shadow-2xl rounded-2xl p-0 overflow-hidden transform transition-all animate-in fade-in zoom-in-95 duration-200 border border-gray-100 dark:border-base-200">
                 <div className="flex flex-col items-center text-center p-6 pt-8">
                     <div className={`w-14 h-14 rounded-full flex items-center justify-center mb-4 shadow-sm ${getIconBg()}`}>
                         {getIcon()}
@@ -117,8 +120,8 @@ export default function ModalDialog({
                     <div className="flex gap-3 w-full">
                         {showCancel && (
                             <button
+                                ref={cancelBtnRef}
                                 type="button"
-                                autoFocus={isDestructive}
                                 disabled={isLoading}
                                 className="flex-1 px-4 py-2.5 bg-gray-100 dark:bg-base-200 text-gray-700 dark:text-gray-300 font-medium rounded-xl hover:bg-gray-200 dark:hover:bg-base-300 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 dark:focus-visible:ring-base-300 disabled:opacity-50 disabled:cursor-not-allowed"
                                 onClick={onCancel}
@@ -127,8 +130,8 @@ export default function ModalDialog({
                             </button>
                         )}
                         <button
+                            ref={confirmBtnRef}
                             type="button"
-                            autoFocus={!isDestructive || !showCancel}
                             disabled={isLoading}
                             className={`flex-1 px-4 py-2.5 text-white font-medium rounded-xl shadow-md transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed ${isDestructive && type === 'confirm'
                                 ? 'bg-red-600 hover:bg-red-700 focus-visible:ring-red-500 shadow-red-100'
@@ -142,6 +145,20 @@ export default function ModalDialog({
                     </div>
                 </div>
             </div>
-        </dialog>
+            <div
+                className="modal-backdrop bg-black/40 backdrop-blur-sm"
+                onClick={() => {
+                    if (!isLoading) {
+                        if (showCancel) {
+                            onCancel?.();
+                        } else {
+                            onConfirm();
+                        }
+                    }
+                }}
+            />
+        </div>
     );
+
+    return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 }

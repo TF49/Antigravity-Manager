@@ -8,11 +8,13 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { request as invoke } from '../../utils/request';
 import { isTauri } from '../../utils/env';
 import { copyToClipboard } from '../../utils/clipboard';
+import { showToast } from '../common/ToastContainer';
 import * as accountService from '../../services/accountService';
+import type { Account } from '../../types/account';
 import type { ProxyEntry, ProxyPoolConfig } from '../../types/config';
 
 interface AddAccountDialogProps {
-    onAdd: (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<void>;
+    onAdd: (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<Account | void>;
     showText?: boolean;
 }
 
@@ -285,6 +287,7 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
 
         // 1. 尝试解析输入
         let tokens: string[] = [];
+        const metadataByToken = new Map<string, { account_group?: string; custom_label?: string }>();
         const input = refreshToken.trim();
 
         try {
@@ -292,9 +295,26 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
             if (input.startsWith('[') && input.endsWith(']')) {
                 const parsed = JSON.parse(input);
                 if (Array.isArray(parsed)) {
-                    tokens = parsed
-                        .map((item: any) => item.refresh_token)
-                        .filter((t: any) => typeof t === 'string' && t.startsWith('1//'));
+                    for (const item of parsed) {
+                        const token = item?.refresh_token;
+                        if (typeof token === 'string' && token.startsWith('1//')) {
+                            tokens.push(token);
+                            const accountGroup =
+                                typeof item.account_group === 'string' && item.account_group.trim()
+                                    ? item.account_group.trim()
+                                    : undefined;
+                            const customLabel =
+                                typeof item.custom_label === 'string' && item.custom_label.trim()
+                                    ? item.custom_label.trim()
+                                    : undefined;
+                            if (accountGroup || customLabel) {
+                                metadataByToken.set(token, {
+                                    account_group: accountGroup,
+                                    custom_label: customLabel,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         } catch (e) {
@@ -331,7 +351,17 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
             setMessage(t('accounts.add.token.batch_progress', { current: i + 1, total: tokens.length }));
 
             try {
-                await onAdd("", currentToken, proxyOptions);
+                const added = await onAdd("", currentToken, proxyOptions);
+                const meta = metadataByToken.get(currentToken);
+                if (added && typeof added === 'object' && 'id' in added && meta) {
+                    const store = useAccountStore.getState();
+                    if (meta.account_group) {
+                        await store.updateAccountGroup([added.id], meta.account_group).catch(() => {});
+                    }
+                    if (meta.custom_label) {
+                        await store.updateAccountLabel(added.id, meta.custom_label).catch(() => {});
+                    }
+                }
                 successCount++;
             } catch (error) {
                 console.error(`Failed to add token ${i + 1}:`, error);
@@ -625,7 +655,7 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
     const handleImportCustomDb = async () => {
         try {
             if (!isTauri()) {
-                alert(t('common.tauri_api_not_loaded') || 'Storage import only works in desktop app.');
+                showToast(t('common.tauri_api_not_loaded') || 'Storage import only works in desktop app.', 'warning');
                 return;
             }
             const selected = await open({

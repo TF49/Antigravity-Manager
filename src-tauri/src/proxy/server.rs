@@ -1032,6 +1032,10 @@ impl AxumServer {
             .route("/accounts/export", post(admin_export_accounts))
             .route("/accounts/reorder", post(admin_reorder_accounts))
             .route(
+                "/accounts/groups/assign",
+                post(admin_batch_update_account_group),
+            )
+            .route(
                 "/accounts/groups/replace",
                 post(admin_replace_account_group),
             )
@@ -4188,6 +4192,14 @@ struct AccountGroupRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct BatchAccountGroupRequest {
+    #[serde(alias = "accountIds")]
+    account_ids: Vec<String>,
+    #[serde(default)]
+    group: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ReplaceAccountGroupRequest {
     #[serde(alias = "oldGroup")]
     old_group: String,
@@ -4254,6 +4266,15 @@ async fn admin_update_account_group(
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })))?;
     Ok(StatusCode::OK)
+}
+
+async fn admin_batch_update_account_group(
+    Json(payload): Json<BatchAccountGroupRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    crate::commands::batch_update_account_group(payload.account_ids, payload.group)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })))
 }
 
 async fn admin_replace_account_group(

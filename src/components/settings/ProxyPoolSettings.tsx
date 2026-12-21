@@ -10,6 +10,7 @@ import BatchImportModal from './proxy/BatchImportModal';
 import ProxyBindingManager from './proxy/ProxyBindingManager';
 import ProxyLaneSponsorBanner from './proxy/ProxyLaneSponsorBanner';
 import { useAccountStore } from '../../stores/useAccountStore';
+import ModalDialog from '../common/ModalDialog';
 
 interface ProxyPoolSettingsProps {
     config: ProxyPoolConfig;
@@ -25,6 +26,7 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
     const [isTesting, setIsTesting] = useState(false);
     const [accountBindings, setAccountBindings] = useState<Record<string, string>>({});
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+    const [isBatchDeleteConfirmOpen, setIsBatchDeleteConfirmOpen] = useState(false);
     const configRef = useRef(config);
     configRef.current = config;
     const onChangeRef = useRef(onChange);
@@ -129,12 +131,15 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
 
     const handleBatchDelete = () => {
         if (selectedIds.size === 0) return;
-        if (confirm(t('settings.proxy_pool.confirm_batch_delete', 'Are you sure you want to delete selected proxies?'))) {
-            const newProxies = safeConfig.proxies.filter(p => !selectedIds.has(p.id));
-            onChange({ ...safeConfig, proxies: newProxies });
-            setSelectedIds(new Set());
-            showToast(t('common.deleted', 'Deleted successfully'), 'success');
-        }
+        setIsBatchDeleteConfirmOpen(true);
+    };
+
+    const executeBatchDelete = () => {
+        setIsBatchDeleteConfirmOpen(false);
+        const newProxies = safeConfig.proxies.filter(p => !selectedIds.has(p.id));
+        onChange({ ...safeConfig, proxies: newProxies });
+        setSelectedIds(new Set());
+        showToast(t('common.deleted', 'Deleted successfully'), 'success');
     };
 
     const handleBatchToggleEnabled = (enabled: boolean) => {
@@ -390,6 +395,17 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
                     proxies={safeConfig.proxies}
                 />
             )}
+
+            <ModalDialog
+                isOpen={isBatchDeleteConfirmOpen}
+                title={t('common.delete', 'Delete')}
+                message={t('settings.proxy_pool.confirm_batch_delete', 'Are you sure you want to delete selected proxies?')}
+                type="confirm"
+                confirmText={t('common.delete', 'Delete')}
+                isDestructive={true}
+                onConfirm={executeBatchDelete}
+                onCancel={() => setIsBatchDeleteConfirmOpen(false)}
+            />
         </div>
     );
 }

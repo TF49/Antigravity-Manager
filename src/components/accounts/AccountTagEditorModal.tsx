@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Tag, Plus, X, ArrowUp, ArrowDown, Check, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { parseTags, formatTags, reorderTags } from '../../utils/tagUtils';
+import { isMac, isTauri } from '../../utils/env';
 
 export interface AccountTagEditorModalProps {
     isOpen: boolean;
@@ -128,8 +129,10 @@ export default function AccountTagEditorModal({
     };
 
     return createPortal(
-        <div className="modal modal-open z-[100]">
-            <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-8 z-[110]" />
+        <div role="dialog" aria-modal="true" className="modal modal-open z-[100]">
+            {isTauri() && isMac() && (
+                <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-8 z-[110]" />
+            )}
 
             <div className="modal-box relative max-w-md bg-white dark:bg-base-100 shadow-2xl rounded-2xl p-0 overflow-hidden transform transition-all animate-in fade-in zoom-in-95 duration-200">
                 {/* Header */}

@@ -7,6 +7,7 @@ import {
     PromptRewriteRule,
     RECOMMENDED_PROMPT_REWRITE_PRESETS,
 } from "../../types/config";
+import ModalDialog from "../common/ModalDialog";
 
 interface PromptRewriteSettingsProps {
     config: PromptRewriteConfig;
@@ -33,6 +34,7 @@ export default function PromptRewriteSettings({
 }: PromptRewriteSettingsProps) {
     const { t } = useTranslation();
     const [editing, setEditing] = useState<PromptRewriteRule | null>(null);
+    const [isRestoreConfirmOpen, setIsRestoreConfirmOpen] = useState(false);
     const rules = config.rules || [];
     const normalizeIdentity = config.normalize_identity !== false;
 
@@ -78,12 +80,11 @@ export default function PromptRewriteSettings({
     };
 
     const restoreDefaultPresets = () => {
-        const confirmed = window.confirm(
-            t("proxy.prompt_rewrite.restore_presets_confirm", {
-                defaultValue: "这将把风控清理规则恢复为官方最新的默认预设（共 11 条），是否确定继续？",
-            })
-        );
-        if (!confirmed) return;
+        setIsRestoreConfirmOpen(true);
+    };
+
+    const executeRestoreDefaultPresets = () => {
+        setIsRestoreConfirmOpen(false);
         onChange({
             ...config,
             rules: [...RECOMMENDED_PROMPT_REWRITE_PRESETS],
@@ -521,6 +522,19 @@ export default function PromptRewriteSettings({
                     </div>,
                     document.body
                 )}
+
+            <ModalDialog
+                isOpen={isRestoreConfirmOpen}
+                title={t("proxy.prompt_rewrite.restore_presets", { defaultValue: "恢复默认预设" })}
+                message={t("proxy.prompt_rewrite.restore_presets_confirm", {
+                    defaultValue: "这将把风控清理规则恢复为官方最新的默认预设（共 11 条），是否确定继续？",
+                })}
+                type="confirm"
+                confirmText={t("common.confirm", "确认")}
+                isDestructive={true}
+                onConfirm={executeRestoreDefaultPresets}
+                onCancel={() => setIsRestoreConfirmOpen(false)}
+            />
         </div>
     );
 }

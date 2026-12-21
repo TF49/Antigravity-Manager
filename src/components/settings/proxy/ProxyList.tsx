@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { ProxyEntry } from '../../../types/config';
 import ProxyEditModal from './ProxyEditModal';
 import { Account } from '../../../types/account';
+import ModalDialog from '../../common/ModalDialog';
 
 interface ProxyListProps {
     proxies: ProxyEntry[];
@@ -20,6 +21,7 @@ export default function ProxyList({ proxies, onUpdate, accountBindings, accounts
     const { t } = useTranslation();
     const [editingProxy, setEditingProxy] = useState<ProxyEntry | undefined>(undefined);
     const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+    const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
 
     const handleEdit = (proxy: ProxyEntry) => {
         setEditingProxy(proxy);
@@ -27,9 +29,13 @@ export default function ProxyList({ proxies, onUpdate, accountBindings, accounts
     };
 
     const handleDelete = (id: string) => {
-        if (confirm(t('settings.proxy_pool.confirm_delete', 'Are you sure you want to delete this proxy?'))) {
-            onUpdate(proxies.filter(p => p.id !== id));
-        }
+        setDeleteConfirmId(id);
+    };
+
+    const executeDelete = () => {
+        if (!deleteConfirmId) return;
+        onUpdate(proxies.filter(p => p.id !== deleteConfirmId));
+        setDeleteConfirmId(null);
     };
 
     const handleSaveProxy = (entry: ProxyEntry) => {
@@ -265,6 +271,17 @@ export default function ProxyList({ proxies, onUpdate, accountBindings, accounts
                     isEditing={true}
                 />
             )}
+
+            <ModalDialog
+                isOpen={deleteConfirmId !== null}
+                title={t('common.delete', 'Delete')}
+                message={t('settings.proxy_pool.confirm_delete', 'Are you sure you want to delete this proxy?')}
+                type="confirm"
+                confirmText={t('common.delete', 'Delete')}
+                isDestructive={true}
+                onConfirm={executeDelete}
+                onCancel={() => setDeleteConfirmId(null)}
+            />
         </div>
     );
 }

@@ -102,6 +102,7 @@ interface AccountTableProps {
     onWarmup?: (accountId: string) => void;
     onUpdateLabel?: (accountId: string, label: string) => void;
     onEditGroup?: (accountId: string) => void;
+    onOpenActions?: (accountId: string, initialView: 'menu' | 'tags') => void;
     /** 拖拽排序回调，当用户完成拖拽时触发 */
     onReorder?: (accountIds: string[]) => void;
     onViewError: (accountId: string) => void;
@@ -110,6 +111,7 @@ interface AccountTableProps {
     onSortToggle?: (key: 'quota' | 'last_used') => void;
     onQuotaMetricChange?: (metric: QuotaSortMetric) => void;
     totalSortedCount?: number;
+    isGroupSortingActive?: boolean;
 }
 
 interface SortableRowProps {
@@ -120,6 +122,7 @@ interface SortableRowProps {
     activeClients?: ActiveClientsStatus;
     isSwitching: boolean;
     isDragging?: boolean;
+    isGroupBoundary?: boolean;
     onSelect: () => void;
     onSwitch: (targetIde?: string) => void;
     onRefresh: () => void;
@@ -131,6 +134,7 @@ interface SortableRowProps {
     onWarmup?: () => void;
     onUpdateLabel?: (label: string) => void;
     onEditGroup?: () => void;
+    onOpenActions?: (initialView: 'menu' | 'tags') => void;
     onViewError: () => void;
     isDragDisabled?: boolean;
     hideClaudeGptQuota?: boolean;
@@ -153,6 +157,7 @@ interface AccountRowContentProps {
     onWarmup?: () => void;
     onUpdateLabel?: (label: string) => void;
     onEditGroup?: () => void;
+    onOpenActions?: (initialView: 'menu' | 'tags') => void;
     onViewError: () => void;
     hideClaudeGptQuota?: boolean;
 }
@@ -203,9 +208,11 @@ function SortableAccountRow({
     onWarmup,
     onUpdateLabel,
     onEditGroup,
+    onOpenActions,
     onViewError,
     isDragDisabled = false,
     hideClaudeGptQuota = false,
+    isGroupBoundary = false,
 }: SortableRowProps) {
     const { t } = useTranslation();
     const {
@@ -239,6 +246,7 @@ function SortableAccountRow({
             style={style as React.CSSProperties}
             className={cn(
                 "group transition-colors border-b border-gray-100 dark:border-base-200",
+                isGroupBoundary && "border-t-2 border-t-sky-200/80 dark:border-t-sky-800/60",
                 isPedaling && "bg-amber-50/50 dark:bg-amber-950/20 border-l-4 border-l-amber-500",
                 !isPedaling && isRowCurrent && "bg-blue-50/50 dark:bg-blue-900/10",
                 isDragging && "bg-blue-100 dark:bg-blue-900/30 shadow-lg",
@@ -290,6 +298,7 @@ function SortableAccountRow({
                 onWarmup={onWarmup}
                 onUpdateLabel={onUpdateLabel}
                 onEditGroup={onEditGroup}
+                onOpenActions={onOpenActions}
                 onViewError={onViewError}
                 hideClaudeGptQuota={hideClaudeGptQuota}
             />
@@ -318,6 +327,7 @@ function AccountRowContent({
     onWarmup,
     onUpdateLabel,
     onEditGroup,
+    onOpenActions,
     onViewError,
     hideClaudeGptQuota = false,
 }: AccountRowContentProps) {
@@ -335,8 +345,12 @@ function AccountRowContent({
 
     const openTagEditor = (e: React.MouseEvent) => {
         e.stopPropagation();
-        setActionsModalInitialView('tags');
-        setIsActionsModalOpen(true);
+        if (onOpenActions) {
+            onOpenActions('tags');
+        } else {
+            setActionsModalInitialView('tags');
+            setIsActionsModalOpen(true);
+        }
     };
 
     const handleCopyCredentials = async (e: React.MouseEvent) => {
@@ -435,6 +449,25 @@ function AccountRowContent({
                         >
                             <Tag className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>
+                        {onEditGroup && (
+                            <button
+                                type="button"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    onEditGroup();
+                                }}
+                                className={cn(
+                                    "p-1 rounded hover:bg-sky-50 dark:hover:bg-sky-950/30 transition-colors shrink-0",
+                                    account.account_group
+                                        ? "text-sky-500 hover:text-sky-600 dark:text-sky-400"
+                                        : "text-gray-400 hover:text-sky-600 dark:hover:text-sky-400"
+                                )}
+                                title={t('accounts.groups.assign_title', '设置账号分组')}
+                                aria-label={t('accounts.groups.assign_title', '设置账号分组')}
+                            >
+                                <Folder className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                        )}
                         <button
                             type="button"
                             onClick={(e) => {
@@ -792,10 +825,14 @@ function AccountRowContent({
             <td className="px-2 py-1 align-middle">
                 <div className="flex flex-col">
                     <span className="text-xs font-medium text-gray-600 dark:text-gray-400 font-mono whitespace-nowrap">
-                        {new Date(account.last_used * 1000).toLocaleDateString()}
+                        {Number.isFinite(account.last_used) && account.last_used > 0
+                            ? new Date(account.last_used * 1000).toLocaleDateString()
+                            : '-'}
                     </span>
                     <span className="text-[10px] text-gray-400 dark:text-gray-500 font-mono whitespace-nowrap leading-tight">
-                        {new Date(account.last_used * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        {Number.isFinite(account.last_used) && account.last_used > 0
+                            ? new Date(account.last_used * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                            : ''}
                     </span>
                 </div>
             </td>
@@ -804,10 +841,12 @@ function AccountRowContent({
             <td className={cn(
                 "px-1 py-1 sticky right-0 w-[164px] min-w-[164px] max-w-[164px] z-10 shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.1)] dark:shadow-[-12px_0_12px_-12px_rgba(255,255,255,0.05)] text-center align-middle",
                 // 动态背景色处理
-                isRowActive
-                    ? "bg-[#f1f6ff] dark:bg-[#1e2330]" // 接近 blue-50/50 的实色
-                    : "bg-white dark:bg-base-100",
-                !isRowActive && "group-hover:bg-gray-50 dark:group-hover:bg-base-200"
+                isPedaling
+                    ? "bg-[#fffbeb] dark:bg-[#231c10]"
+                    : isRowActive
+                        ? "bg-[#f1f6ff] dark:bg-[#1e2330]" // 接近 blue-50/50 的实色
+                        : "bg-white dark:bg-base-100",
+                !isRowActive && !isPedaling && "group-hover:bg-gray-50 dark:group-hover:bg-base-200"
             )}>
                 <div className="grid grid-cols-2 gap-1 w-full max-w-[156px] mx-auto">
                     {/* 1. 切换（点击向上展开 4 个客户端微标选项） */}
@@ -861,8 +900,12 @@ function AccountRowContent({
                         className="flex items-center justify-center gap-0.5 px-1 py-1 rounded-lg text-xs font-semibold transition-all shadow-xs bg-gray-50 dark:bg-base-200 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-base-300 border border-gray-200 dark:border-base-300 active:scale-95"
                         onClick={(e) => {
                             e.stopPropagation();
-                            setActionsModalInitialView('menu');
-                            setIsActionsModalOpen(true);
+                            if (onOpenActions) {
+                                onOpenActions('menu');
+                            } else {
+                                setActionsModalInitialView('menu');
+                                setIsActionsModalOpen(true);
+                            }
                         }}
                         title={t('accounts.actions_modal.title', '账号操作管理')}
                     >
@@ -871,32 +914,34 @@ function AccountRowContent({
                     </button>
                 </div>
 
-                {/* Modals */}
-                <AccountActionsModal
-                    isOpen={isActionsModalOpen}
-                    onClose={() => setIsActionsModalOpen(false)}
-                    initialView={actionsModalInitialView}
-                    account={account}
-                    onSwitch={(target) => onSwitch(target)}
-                    onWarmup={onWarmup}
-                    onViewDevice={() => {
-                        setIsActionsModalOpen(false);
-                        onViewDevice();
-                    }}
-                    onViewDetails={() => {
-                        setIsActionsModalOpen(false);
-                        onViewDetails();
-                    }}
-                    onExport={onExport}
-                    onUpdateLabel={onUpdateLabel}
-                    onOpenGroupEditor={onEditGroup}
-                    onDelete={() => {
-                        setIsActionsModalOpen(false);
-                        onDelete();
-                    }}
-                    isSwitching={isSwitching}
-                    isRefreshing={isRefreshing}
-                />
+                {/* Modals fallback when parent doesn't manage single-instance modal */}
+                {!onOpenActions && (
+                    <AccountActionsModal
+                        isOpen={isActionsModalOpen}
+                        onClose={() => setIsActionsModalOpen(false)}
+                        initialView={actionsModalInitialView}
+                        account={account}
+                        onSwitch={(target) => onSwitch(target)}
+                        onWarmup={onWarmup}
+                        onViewDevice={() => {
+                            setIsActionsModalOpen(false);
+                            onViewDevice();
+                        }}
+                        onViewDetails={() => {
+                            setIsActionsModalOpen(false);
+                            onViewDetails();
+                        }}
+                        onExport={onExport}
+                        onUpdateLabel={onUpdateLabel}
+                        onOpenGroupEditor={onEditGroup}
+                        onDelete={() => {
+                            setIsActionsModalOpen(false);
+                            onDelete();
+                        }}
+                        isSwitching={isSwitching}
+                        isRefreshing={isRefreshing}
+                    />
+                )}
             </td>
         </>
     );
@@ -930,12 +975,14 @@ function AccountTable({
     onWarmup,
     onUpdateLabel,
     onEditGroup,
+    onOpenActions,
     onViewError,
     sortState,
     hasArgonQuotaGroup,
     onSortToggle,
     onQuotaMetricChange,
     totalSortedCount,
+    isGroupSortingActive = false,
 }: AccountTableProps) {
     const { t } = useTranslation();
 
@@ -1034,6 +1081,10 @@ function AccountTable({
 
     const accountIds = useMemo(() => sortedAccounts.map(a => a.id), [sortedAccounts]);
     const activeAccount = useMemo(() => sortedAccounts.find(a => a.id === activeId), [sortedAccounts, activeId]);
+    const selectedOnPageCount = useMemo(
+        () => accounts.filter(a => selectedIds.has(a.id)).length,
+        [accounts, selectedIds],
+    );
 
     const handleDragStart = (event: DragStartEvent) => {
         if (isSortingActive) return;
@@ -1051,6 +1102,20 @@ function AccountTable({
             const newIndex = accountIds.indexOf(over.id as string);
 
             if (oldIndex !== -1 && newIndex !== -1 && onReorder) {
+                if (isGroupSortingActive) {
+                    const activeGroup = sortedAccounts[oldIndex]?.account_group?.trim().toLocaleLowerCase() || '';
+                    const overGroup = sortedAccounts[newIndex]?.account_group?.trim().toLocaleLowerCase() || '';
+                    if (activeGroup !== overGroup) {
+                        showToast(
+                            t(
+                                'accounts.groups.drag_cross_group_blocked',
+                                '已开启按组排列，跨组拖拽请先关闭“按组排列”或在分组管理中调整组别顺序',
+                            ),
+                            'info',
+                        );
+                        return;
+                    }
+                }
                 onReorder(arrayMove(accountIds, oldIndex, newIndex));
             }
         }
@@ -1083,8 +1148,8 @@ function AccountTable({
                             <th scope="col" className="px-1 py-2 text-center w-9 min-w-[36px] align-middle">
                                 <div className="flex items-center justify-center">
                                     <SelectionCheckbox
-                                        checked={accounts.length > 0 && selectedIds.size === accounts.length}
-                                        indeterminate={selectedIds.size > 0 && selectedIds.size < accounts.length}
+                                        checked={accounts.length > 0 && selectedOnPageCount === accounts.length}
+                                        indeterminate={selectedOnPageCount > 0 && selectedOnPageCount < accounts.length}
                                         onChange={onToggleAll}
                                         ariaLabel={t('accounts.select_all', 'Select all accounts')}
                                     />
@@ -1207,7 +1272,15 @@ function AccountTable({
                     </thead >
                     <SortableContext items={accountIds} strategy={verticalListSortingStrategy}>
                         <tbody className="divide-y divide-gray-100 dark:divide-base-200">
-                            {sortedAccounts.map((account) => (
+                            {sortedAccounts.map((account, index) => {
+                                const currentGroupKey = account.account_group?.trim().toLocaleLowerCase() || '';
+                                const prevGroupKey =
+                                    index > 0
+                                        ? sortedAccounts[index - 1]?.account_group?.trim().toLocaleLowerCase() || ''
+                                        : '';
+                                const isGroupBoundary =
+                                    isGroupSortingActive && index > 0 && currentGroupKey !== prevGroupKey;
+                                return (
                                 <SortableAccountRow
                                     key={account.id}
                                     account={account}
@@ -1228,11 +1301,14 @@ function AccountTable({
                                     onWarmup={onWarmup ? () => onWarmup(account.id) : undefined}
                                     onUpdateLabel={onUpdateLabel ? (label: string) => onUpdateLabel(account.id, label) : undefined}
                                     onEditGroup={onEditGroup ? () => onEditGroup(account.id) : undefined}
+                                    onOpenActions={onOpenActions ? (view) => onOpenActions(account.id, view) : undefined}
                                     onViewError={() => onViewError(account.id)}
                                     isDragDisabled={isSortingActive}
                                     hideClaudeGptQuota={hideClaudeGptQuota}
+                                    isGroupBoundary={isGroupBoundary}
                                 />
-                            ))}
+                                );
+                            })}
                         </tbody>
                     </SortableContext>
                 </table >

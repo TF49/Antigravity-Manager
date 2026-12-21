@@ -72,6 +72,9 @@ pub struct AppConfig {
     /// 静默常驻模式：暂停所有后台自动联网探测与轮询，仅保留手动切号与手动刷新
     #[serde(default)]
     pub silent_mode: bool,
+    /// 账号分组显示顺序（未在此列表中的分组按字母序跟在后面）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_group_order: Vec<String>,
 }
 
 fn default_tray_click_action() -> String {
@@ -313,6 +316,7 @@ impl AppConfig {
             wsl_sync_enabled: false,
             wsl_custom_home: None,
             silent_mode: false,
+            account_group_order: Vec::new(),
         }
     }
 }
@@ -413,5 +417,21 @@ mod tests {
         let saved = serde_json::to_string(&config).unwrap();
         let restored: AppConfig = serde_json::from_str(&saved).unwrap();
         assert!(restored.silent_mode);
+    }
+
+    #[test]
+    fn account_group_order_defaults_empty_and_roundtrips() {
+        let mut config = AppConfig::new();
+        assert!(config.account_group_order.is_empty());
+
+        let mut value = serde_json::to_value(&config).unwrap();
+        value.as_object_mut().unwrap().remove("account_group_order");
+        let restored_missing: AppConfig = serde_json::from_value(value).unwrap();
+        assert!(restored_missing.account_group_order.is_empty());
+
+        config.account_group_order = vec!["主力组".to_string(), "备用组".to_string()];
+        let saved = serde_json::to_string(&config).unwrap();
+        let restored: AppConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.account_group_order, vec!["主力组", "备用组"]);
     }
 }

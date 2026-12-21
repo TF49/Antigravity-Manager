@@ -214,7 +214,7 @@ export default function ModelAccountBindingManager({
                                     key={p}
                                     type="button"
                                     onClick={() => applyPreset(p)}
-                                    className="btn btn-2xs btn-outline border-dashed text-[10px] font-mono px-1.5 py-0.5"
+                                    className="btn btn-xs btn-outline border-dashed text-[10px] font-mono px-1.5 py-0.5"
                                 >
                                     {p}
                                 </button>
@@ -359,7 +359,7 @@ export default function ModelAccountBindingManager({
                         <button
                             type="button"
                             onClick={cancelEdit}
-                            className="btn btn-xs btn-ghost"
+                            className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-base-200 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-base-300 hover:bg-gray-100 dark:hover:bg-base-300 transition-colors disabled:opacity-50"
                             disabled={saving}
                         >
                             {t('common.cancel', '取消')}
@@ -367,7 +367,7 @@ export default function ModelAccountBindingManager({
                         <button
                             type="button"
                             onClick={handleSaveBinding}
-                            className="btn btn-xs btn-primary px-3"
+                            className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-xs transition-all active:scale-[0.98] disabled:opacity-50"
                             disabled={saving || !pattern.trim() || selectedAccountIds.length === 0}
                         >
                             {saving ? t('common.saving', '保存中...') : t('common.save', '保存')}

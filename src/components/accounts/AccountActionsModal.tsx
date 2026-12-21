@@ -499,10 +499,10 @@ export default function AccountActionsModal({
                         </div>
 
                         {/* Footer */}
-                        <div className="flex items-center justify-end px-6 py-3 border-t border-gray-100 dark:border-base-200 bg-gray-50/50 dark:bg-base-200/40">
+                        <div className="flex items-center justify-end px-6 py-3.5 border-t border-gray-100 dark:border-base-200 bg-gray-50/50 dark:bg-base-200/40">
                             <button
                                 onClick={onClose}
-                                className="btn btn-sm btn-ghost text-gray-600 dark:text-gray-300"
+                                className="px-4 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-base-200 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-base-300 hover:bg-gray-100 dark:hover:bg-base-300 shadow-2xs transition-all active:scale-[0.98]"
                             >
                                 {t('common.close')}
                             </button>
@@ -571,7 +571,7 @@ export default function AccountActionsModal({
                                     <button
                                         type="button"
                                         onClick={() => handleAddTag(inputValue)}
-                                        className="btn btn-primary bg-indigo-600 hover:bg-indigo-700 border-none text-white px-4 gap-1.5"
+                                        className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-sm shadow-indigo-600/20 inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-all active:scale-[0.98]"
                                     >
                                         <Plus className="w-4 h-4" />
                                         {t('accounts.tag_editor.add_btn', '添加')}
@@ -669,7 +669,7 @@ export default function AccountActionsModal({
                         </div>
 
                         {/* Footer */}
-                        <div className="flex items-center justify-between px-6 py-3 border-t border-gray-100 dark:border-base-200 bg-gray-50/50 dark:bg-base-200/40">
+                        <div className="flex items-center justify-between px-6 py-3.5 border-t border-gray-100 dark:border-base-200 bg-gray-50/50 dark:bg-base-200/40">
                             <button
                                 type="button"
                                 disabled={isSavingTags}
@@ -680,7 +680,7 @@ export default function AccountActionsModal({
                                         setCurrentView('menu');
                                     }
                                 }}
-                                className="btn btn-sm btn-ghost text-gray-600 dark:text-gray-300"
+                                className="px-4 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-base-200 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-base-300 hover:bg-gray-100 dark:hover:bg-base-300 shadow-2xs transition-all active:scale-[0.98] disabled:opacity-50"
                             >
                                 {t('common.cancel', '取消')}
                             </button>
@@ -688,7 +688,7 @@ export default function AccountActionsModal({
                                 type="button"
                                 disabled={isSavingTags}
                                 onClick={handleSaveTags}
-                                className="btn btn-sm btn-primary bg-indigo-600 hover:bg-indigo-700 border-none text-white px-5 gap-1.5"
+                                className="px-5 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm shadow-indigo-600/20 inline-flex items-center justify-center gap-1.5 transition-all active:scale-[0.98] disabled:opacity-50"
                             >
                                 {isSavingTags ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
                                 <span>{t('common.save', '保存')}</span>

@@ -3,6 +3,7 @@ import { useTranslation, Trans } from "react-i18next";
 import { Save, Check, Layers, HelpCircle, HardDrive, Trash2, AlertTriangle, ArrowRight, RotateCcw, Sliders } from "lucide-react";
 import { request } from "../../utils/request";
 import { showToast } from "../common/ToastContainer";
+import ModalDialog from "../common/ModalDialog";
 import {
     ThinkingBudgetConfig,
     ThinkingModeMappingConfig,
@@ -207,6 +208,7 @@ export default function ThinkingBudget({
         thinking?: { sessions?: number; memory_turns?: number; memory_bytes?: number };
     } | null>(null);
     const [isClearingSignatureCache, setIsClearingSignatureCache] = useState(false);
+    const [showClearSignatureConfirm, setShowClearSignatureConfirm] = useState(false);
 
     const loadSignatureCacheStats = async () => {
         try {
@@ -221,12 +223,12 @@ export default function ThinkingBudget({
         void loadSignatureCacheStats();
     }, []);
 
-    const handleClearSignatureCache = async () => {
-        if (!window.confirm(t("proxy.config.thinking_budget.clear_signature_confirm", {
-            defaultValue: "确定清空工具签名缓存吗？不会影响请求日志与思考块。",
-        }))) {
-            return;
-        }
+    const handleClearSignatureCache = () => {
+        setShowClearSignatureConfirm(true);
+    };
+
+    const executeClearSignatureCache = async () => {
+        setShowClearSignatureConfirm(false);
         setIsClearingSignatureCache(true);
         try {
             const res = await request<number | { cleared?: number }>("clear_signature_cache");
@@ -983,7 +985,7 @@ export default function ThinkingBudget({
                         <div className="modal-action mt-5 flex justify-end gap-2">
                             <button
                                 type="button"
-                                className="btn btn-sm btn-ghost"
+                                className="px-4 py-2 rounded-xl text-xs font-semibold bg-gray-100 dark:bg-base-200 text-gray-700 dark:text-gray-200 border border-gray-200/80 dark:border-base-300 hover:bg-gray-200 dark:hover:bg-base-300 transition-colors disabled:opacity-50"
                                 onClick={() => setShowClearThinkingConfirm(false)}
                                 disabled={isClearingThinking}
                             >
@@ -991,7 +993,7 @@ export default function ThinkingBudget({
                             </button>
                             <button
                                 type="button"
-                                className="btn btn-sm btn-error text-white gap-1.5"
+                                className="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white shadow-sm shadow-rose-600/20 inline-flex items-center gap-1.5 transition-all active:scale-[0.98] disabled:opacity-50"
                                 onClick={handleClearThinkingStore}
                                 disabled={isClearingThinking}
                             >
@@ -1012,6 +1014,21 @@ export default function ThinkingBudget({
                     />
                 </div>
             )}
+
+            <ModalDialog
+                isOpen={showClearSignatureConfirm}
+                title={t("proxy.config.thinking_budget.clear_signature_btn", {
+                    defaultValue: "清空签名缓存",
+                })}
+                message={t("proxy.config.thinking_budget.clear_signature_confirm", {
+                    defaultValue: "确定清空工具签名缓存吗？不会影响请求日志与思考块。",
+                })}
+                type="confirm"
+                confirmText={t("common.confirm", "确认")}
+                isDestructive={true}
+                onConfirm={() => void executeClearSignatureCache()}
+                onCancel={() => setShowClearSignatureConfirm(false)}
+            />
         </div>
     );
 }

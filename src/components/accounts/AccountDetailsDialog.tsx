@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { X, Clock, AlertCircle, Bot, Ban, ExternalLink, Copy, Plus, Check, Shield } from 'lucide-react';
+import { X, Clock, AlertCircle, Bot, Ban, ExternalLink, Copy, Plus, Check, Shield, Folder } from 'lucide-react';
 import { createPortal } from 'react-dom';
 import { Account, getAccountTier, getTierLabel, ModelPriorities, ModelAccessMode, ModelAccessRule } from '../../types/account';
 import { formatDate, formatTimeRemaining } from '../../utils/format';
@@ -9,6 +9,7 @@ import { isSupportedDisplayModel } from '../../utils/quotaDisplay';
 import { showToast } from '../common/ToastContainer';
 import { copyToClipboard } from '../../utils/clipboard';
 import { updateAccountModelAccess } from '../../services/accountService';
+import { isMac, isTauri } from '../../utils/env';
 import {
     buildModelPriorityPickerOptions,
     getCanonicalModelSeriesId,
@@ -30,6 +31,7 @@ interface AccountDetailsDialogProps {
     onUpdateModelAccess?: (accountId: string, modelAccess: ModelAccessRule | null) => Promise<void>;
     onUpdateProjectId?: (accountId: string, projectId: string) => Promise<void>;
     onAutoFetchProjectId?: (accountId: string) => Promise<string>;
+    onEditGroup?: (accountId: string) => void;
 }
 
 export default function AccountDetailsDialog({
@@ -39,6 +41,7 @@ export default function AccountDetailsDialog({
     onUpdateModelAccess,
     onUpdateProjectId,
     onAutoFetchProjectId,
+    onEditGroup,
 }: AccountDetailsDialogProps) {
     const { t } = useTranslation();
     const [activeTab, setActiveTab] = useState<'basic' | 'detailed'>('basic');
@@ -181,6 +184,17 @@ export default function AccountDetailsDialog({
         }
         return { priority: base, model_priorities: mp };
     }, [priorityInput, geminiPriorityInput, claudePriorityInput, specificPriorityInputs, account?.priority]);
+
+    useEffect(() => {
+        if (!account) return;
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.key === 'Escape') {
+                onClose();
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [account, onClose]);
 
     if (!account) return null;
 
@@ -424,14 +438,16 @@ export default function AccountDetailsDialog({
     };
 
     return createPortal(
-        <div className="modal modal-open z-[100]">
-            {/* Draggable Top Region */}
-            <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-8 z-[110]" />
+        <div role="dialog" aria-modal="true" className="modal modal-open z-[100]">
+            {/* macOS Overlay Draggable Top Region */}
+            {isTauri() && isMac() && (
+                <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-8 z-[110]" />
+            )}
 
             <div className="modal-box relative max-w-3xl bg-white dark:bg-base-100 shadow-2xl rounded-2xl p-0 overflow-hidden">
                 {/* Header */}
                 <div className="px-6 py-5 border-b border-gray-100 dark:border-base-200 bg-gray-50/50 dark:bg-base-200/50 flex justify-between items-center">
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 flex-wrap min-w-0">
                         <h3 className="font-bold text-lg text-gray-900 dark:text-base-content">{t('accounts.details.title')}</h3>
                         <div className="px-2.5 py-0.5 rounded-full bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 text-xs font-mono text-gray-500 dark:text-gray-400">
                             {account.email}
@@ -451,6 +467,24 @@ export default function AccountDetailsDialog({
                                 </div>
                             );
                         })()}
+                        {onEditGroup ? (
+                            <button
+                                type="button"
+                                onClick={() => onEditGroup(account.id)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/40 dark:hover:bg-sky-900/50 text-sky-700 dark:text-sky-300 text-[11px] font-semibold border border-sky-200/60 dark:border-sky-800/50 transition-colors"
+                                title={t('accounts.groups.assign_title', '设置账号分组')}
+                            >
+                                <Folder className="w-3 h-3 shrink-0" />
+                                <span className="max-w-[140px] truncate">
+                                    {account.account_group?.trim() || t('accounts.groups.ungrouped', '未分组')}
+                                </span>
+                            </button>
+                        ) : account.account_group?.trim() ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 text-[11px] font-semibold border border-sky-200/60 dark:border-sky-800/50">
+                                <Folder className="w-3 h-3 shrink-0" />
+                                <span className="max-w-[140px] truncate">{account.account_group}</span>
+                            </span>
+                        ) : null}
                     </div>
                     <button
                         onClick={onClose}
@@ -687,7 +721,7 @@ export default function AccountDetailsDialog({
                                                             {friendlyName}
                                                         </span>
                                                         {isSeries && (
-                                                            <span className="text-[9px] px-1 py-0.25 rounded bg-indigo-50 dark:bg-indigo-900/40 text-indigo-600 dark:text-indigo-300 font-medium shrink-0">
+                                                            <span className="text-[9px] px-1 py-0.5 rounded bg-indigo-50 dark:bg-indigo-900/40 text-indigo-600 dark:text-indigo-300 font-medium shrink-0">
                                                                 {t('accounts.priority_series_tag', '系列')}
                                                             </span>
                                                         )}
@@ -1095,10 +1129,11 @@ export default function AccountDetailsDialog({
                                     const uniqueLabels = new Set<string>();
                                     return sortModels(
                                         displayModels.map(model => {
-                                            const config = MODEL_CONFIG[model.name.toLowerCase()];
-                                            const label = model.display_name || (config?.i18nKey ? t(config.i18nKey) : (config?.label || model.name));
+                                            const modelName = model.name || '';
+                                            const config = MODEL_CONFIG[modelName.toLowerCase()];
+                                            const label = model.display_name || (config?.i18nKey ? t(config.i18nKey) : (config?.label || modelName));
                                             return {
-                                                id: model.name.toLowerCase(),
+                                                id: modelName.toLowerCase(),
                                                 label: label,
                                                 model
                                             };
@@ -1156,7 +1191,7 @@ export default function AccountDetailsDialog({
                                                     <div className="flex-1 min-w-0">
                                                         <div className="flex items-center gap-1.5">
                                                             {(() => {
-                                                                const Icon = MODEL_CONFIG[model.name.toLowerCase()]?.Icon || Bot;
+                                                                const Icon = MODEL_CONFIG[(model.name || '').toLowerCase()]?.Icon || Bot;
                                                                 return <Icon size={15} className="shrink-0 text-gray-500 group-hover:text-blue-500 transition-colors" />;
                                                             })()}
                                                             <span className="text-xs font-semibold font-mono text-gray-800 dark:text-gray-200 truncate group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">

@@ -41,10 +41,11 @@ interface AccountCardProps {
     onWarmup?: () => void;
     onUpdateLabel?: (label: string) => void;
     onEditGroup?: () => void;
+    onOpenActions?: (initialView: 'menu' | 'tags') => void;
     onViewError: () => void;
 }
 
-function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, activeClients, isRefreshing, isSwitching = false, onSwitch, onRefresh, onViewDetails, onExport, onDelete, onToggleProxy, onViewDevice, onWarmup, onUpdateLabel, onEditGroup, onViewError }: AccountCardProps) {
+function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, activeClients, isRefreshing, isSwitching = false, onSwitch, onRefresh, onViewDetails, onExport, onDelete, onToggleProxy, onViewDevice, onWarmup, onUpdateLabel, onEditGroup, onOpenActions, onViewError }: AccountCardProps) {
     const { t } = useTranslation();
     const { config } = useConfigStore();
     const { active: isPedalActive, targetAccountIds } = usePedalModeStore();
@@ -61,8 +62,12 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
 
     const openTagEditor = (e: React.MouseEvent) => {
         e.stopPropagation();
-        setActionsModalInitialView('tags');
-        setIsActionsModalOpen(true);
+        if (onOpenActions) {
+            onOpenActions('tags');
+        } else {
+            setActionsModalInitialView('tags');
+            setIsActionsModalOpen(true);
+        }
     };
 
     const handleCopyCredentials = async (e: React.MouseEvent) => {
@@ -185,6 +190,25 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                         >
                             <Tag className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>
+                        {onEditGroup && (
+                            <button
+                                type="button"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    onEditGroup();
+                                }}
+                                className={cn(
+                                    "p-1 rounded hover:bg-sky-50 dark:hover:bg-sky-950/30 transition-colors shrink-0",
+                                    account.account_group
+                                        ? "text-sky-500 hover:text-sky-600 dark:text-sky-400"
+                                        : "text-gray-400 hover:text-sky-600 dark:hover:text-sky-400"
+                                )}
+                                title={t('accounts.groups.assign_title', '设置账号分组')}
+                                aria-label={t('accounts.groups.assign_title', '设置账号分组')}
+                            >
+                                <Folder className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                        )}
                         <button
                             type="button"
                             onClick={(e) => {
@@ -454,7 +478,9 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                             )}
                         </div>
                         <span className="text-[10px] text-gray-400 dark:text-gray-500 font-mono shrink-0 whitespace-nowrap">
-                            {new Date(account.last_used * 1000).toLocaleString([], { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                            {Number.isFinite(account.last_used) && account.last_used > 0
+                                ? new Date(account.last_used * 1000).toLocaleString([], { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+                                : '-'}
                         </span>
                     </div>
                 </div>
@@ -568,8 +594,12 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                     type="button"
                     onClick={(e) => {
                         e.stopPropagation();
-                        setActionsModalInitialView('menu');
-                        setIsActionsModalOpen(true);
+                        if (onOpenActions) {
+                            onOpenActions('menu');
+                        } else {
+                            setActionsModalInitialView('menu');
+                            setIsActionsModalOpen(true);
+                        }
                     }}
                     className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition-all bg-gray-50 hover:bg-indigo-50 dark:bg-base-200/50 dark:hover:bg-indigo-900/30 text-gray-700 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 border border-gray-200/60 dark:border-base-300"
                     title={t('common.more', '更多操作')}
@@ -579,32 +609,34 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                 </button>
             </div>
 
-            {/* Modals */}
-            <AccountActionsModal
-                isOpen={isActionsModalOpen}
-                onClose={() => setIsActionsModalOpen(false)}
-                initialView={actionsModalInitialView}
-                account={account}
-                onSwitch={onSwitch}
-                onWarmup={onWarmup}
-                onViewDevice={() => {
-                    setIsActionsModalOpen(false);
-                    onViewDevice();
-                }}
-                onViewDetails={() => {
-                    setIsActionsModalOpen(false);
-                    onViewDetails();
-                }}
-                onExport={onExport}
-                onUpdateLabel={onUpdateLabel}
-                onOpenGroupEditor={onEditGroup}
-                onDelete={() => {
-                    setIsActionsModalOpen(false);
-                    onDelete();
-                }}
-                isSwitching={isSwitching}
-                isRefreshing={isRefreshing}
-            />
+            {/* Modals fallback */}
+            {!onOpenActions && (
+                <AccountActionsModal
+                    isOpen={isActionsModalOpen}
+                    onClose={() => setIsActionsModalOpen(false)}
+                    initialView={actionsModalInitialView}
+                    account={account}
+                    onSwitch={onSwitch}
+                    onWarmup={onWarmup}
+                    onViewDevice={() => {
+                        setIsActionsModalOpen(false);
+                        onViewDevice();
+                    }}
+                    onViewDetails={() => {
+                        setIsActionsModalOpen(false);
+                        onViewDetails();
+                    }}
+                    onExport={onExport}
+                    onUpdateLabel={onUpdateLabel}
+                    onOpenGroupEditor={onEditGroup}
+                    onDelete={() => {
+                        setIsActionsModalOpen(false);
+                        onDelete();
+                    }}
+                    isSwitching={isSwitching}
+                    isRefreshing={isRefreshing}
+                />
+            )}
         </motion.div>
     );
 }

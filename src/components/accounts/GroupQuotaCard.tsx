@@ -185,9 +185,9 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                             )}
                             {summary.key === 'argon' && (
                                 <span className="hidden sm:inline-flex items-center gap-1 shrink-0 ml-0.5">
-                                    <span className="text-[9px] px-1 py-0.2 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300 font-bold">High</span>
-                                    <span className="text-[9px] px-1 py-0.2 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 font-bold">Med</span>
-                                    <span className="text-[9px] px-1 py-0.2 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300 font-bold">Low</span>
+                                    <span className="text-[9px] px-1 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300 font-bold">High</span>
+                                    <span className="text-[9px] px-1 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 font-bold">Med</span>
+                                    <span className="text-[9px] px-1 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300 font-bold">Low</span>
                                 </span>
                             )}
                         </span>

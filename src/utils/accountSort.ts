@@ -149,24 +149,74 @@ function extractQuotaSortValue(account: Account, metric: QuotaSortMetric): SortS
     };
 }
 
-export function sortAccounts(accounts: Account[], state: AccountSortState): Account[] {
-    if (state.key === null || state.direction === null) {
+export interface AccountGroupSortOptions {
+    sortByGroup?: boolean;
+    groupOrder?: string[];
+}
+
+function buildGroupRankMap(groupOrder: string[]): Map<string, number> {
+    const rankMap = new Map<string, number>();
+    let rank = 0;
+    for (const rawName of groupOrder) {
+        const key = rawName.trim().toLocaleLowerCase();
+        if (!key || rankMap.has(key)) continue;
+        rankMap.set(key, rank);
+        rank += 1;
+    }
+    return rankMap;
+}
+
+export function sortAccounts(
+    accounts: Account[],
+    state: AccountSortState,
+    groupOptions?: AccountGroupSortOptions,
+): Account[] {
+    const sortByGroup = Boolean(groupOptions?.sortByGroup);
+    const hasMetricSort = state.key !== null && state.direction !== null;
+
+    if (!sortByGroup && !hasMetricSort) {
         return accounts;
     }
 
     const dirFactor = state.direction === 'asc' ? 1 : -1;
     const isQuotaSort = state.key === 'quota';
     const metric = state.quotaMetric;
+    const groupRankMap = sortByGroup ? buildGroupRankMap(groupOptions?.groupOrder || []) : null;
+    const unlistedGroupRank = groupRankMap ? groupRankMap.size : 0;
 
     // Precompute sort scalars once per account before sorting to avoid repeated summary work.
     const keyed = accounts.map((account, idx) => {
-        const val: SortScalar = isQuotaSort
-            ? extractQuotaSortValue(account, metric)
-            : { primary: account.last_used || 0, tieResetMs: null };
-        return { account, idx, val };
+        const val: SortScalar = hasMetricSort
+            ? isQuotaSort
+                ? extractQuotaSortValue(account, metric)
+                : { primary: account.last_used || 0, tieResetMs: null }
+            : { primary: null, tieResetMs: null };
+        const groupName = account.account_group?.trim() || '';
+        const groupKey = groupName ? groupName.toLocaleLowerCase() : '';
+        const groupRank = !groupRankMap
+            ? 0
+            : !groupKey
+              ? Number.POSITIVE_INFINITY
+              : (groupRankMap.get(groupKey) ?? unlistedGroupRank);
+        return { account, idx, val, groupName, groupKey, groupRank };
     });
 
     keyed.sort((a, b) => {
+        if (sortByGroup) {
+            if (a.groupRank !== b.groupRank) {
+                return a.groupRank - b.groupRank;
+            }
+            if (a.groupKey !== b.groupKey) {
+                // Both groups are outside explicit groupOrder; keep deterministic alphabetical order.
+                const cmp = a.groupName.localeCompare(b.groupName);
+                if (cmp !== 0) return cmp;
+            }
+        }
+
+        if (!hasMetricSort) {
+            return a.idx - b.idx;
+        }
+
         const aVal = a.val.primary;
         const bVal = b.val.primary;
 

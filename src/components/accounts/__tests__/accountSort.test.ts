@@ -52,11 +52,13 @@ function makeAccount(
         claudeWeeklyReset?: string;
         lastUsed?: number;
         noQuota?: boolean;
+        accountGroup?: string;
     } = {}
 ): Account {
     const base: Account = {
         id,
         email: `${id}@example.com`,
+        ...(opts.accountGroup !== undefined ? { account_group: opts.accountGroup } : {}),
         token: {
             access_token: 'tok',
             refresh_token: 'ref',
@@ -229,6 +231,45 @@ test('sorting by reset_time asc orders earliest reset timestamp first and missin
     assertEqual(sorted[0], 'soonest');
     assertEqual(sorted[1], 'later');
     assertEqual(sorted[2], 'missing');
+});
+
+test('sortByGroup orders accounts by explicit groupOrder, unlisted groups alphabetically, and ungrouped last', () => {
+    const groupedAccounts = [
+        makeAccount('ungrouped-1', { gemini5h: 90 }),
+        makeAccount('beta-1', { accountGroup: 'Beta', gemini5h: 30 }),
+        makeAccount('zeta-1', { accountGroup: 'Zeta', gemini5h: 70 }),
+        makeAccount('alpha-low', { accountGroup: 'Alpha', gemini5h: 20 }),
+        makeAccount('alpha-high', { accountGroup: 'Alpha', gemini5h: 80 }),
+        makeAccount('ungrouped-2', { gemini5h: 50 }),
+    ];
+
+    const preserveWithinGroup = sortAccounts(
+        groupedAccounts,
+        { key: null, direction: null, quotaMetric: 'gemini_5h' },
+        { sortByGroup: true, groupOrder: ['Zeta', 'Alpha'] },
+    ).map(a => a.id);
+    assertDeepEqual(preserveWithinGroup, [
+        'zeta-1',
+        'alpha-low',
+        'alpha-high',
+        'beta-1',
+        'ungrouped-1',
+        'ungrouped-2',
+    ]);
+
+    const sortedWithinGroup = sortAccounts(
+        groupedAccounts,
+        { key: 'quota', direction: 'desc', quotaMetric: 'gemini_5h' },
+        { sortByGroup: true, groupOrder: ['Zeta', 'Alpha'] },
+    ).map(a => a.id);
+    assertDeepEqual(sortedWithinGroup, [
+        'zeta-1',
+        'alpha-high',
+        'alpha-low',
+        'beta-1',
+        'ungrouped-1',
+        'ungrouped-2',
+    ]);
 });
 
 console.log(`\nResult: ${passed} passed, ${failed} failed`);

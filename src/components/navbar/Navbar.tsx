@@ -1,7 +1,8 @@
 import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock, KeyRound } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
-import { isTauri, isLinux } from '../../utils/env';
+import { isTauri, isLinux, isMac } from '../../utils/env';
+import { cn } from '../../utils/cn';
 import { NavLogo } from './NavLogo';
 import { NavMenu } from './NavMenu';
 import { NavSettings } from './NavSettings';
@@ -81,13 +82,18 @@ function Navbar() {
         });
     };
 
+    const showMacOverlayDragBar = isTauri() && isMac();
+
     return (
         <header
             style={{ position: 'sticky', top: 0, zIndex: 50 }}
-            className="pt-9 transition-all duration-200 bg-[#FAFBFC] dark:bg-base-300"
+            className={cn(
+                'transition-all duration-200 bg-[#FAFBFC] dark:bg-base-300',
+                showMacOverlayDragBar && 'pt-9'
+            )}
         >
-            {/* 窗口拖拽区域 - Tauri 专用 */}
-            {isTauri() && (
+            {/* macOS Overlay 标题栏专用窗口拖拽区域 */}
+            {showMacOverlayDragBar && (
                 <div
                     className="absolute top-9 left-0 right-0 h-16"
                     style={{ zIndex: 5, backgroundColor: 'rgba(0,0,0,0.001)' }}

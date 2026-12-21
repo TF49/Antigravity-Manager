@@ -2,10 +2,12 @@
 
 import {
   ArrowDown,
+  ArrowDownWideNarrow,
   ArrowUp,
   ArrowUpDown,
   BookCopy,
   Download,
+  FolderCog,
   FolderTree,
   LayoutGrid,
   List,
@@ -18,11 +20,13 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import AccountDetailsDialog from "../components/accounts/AccountDetailsDialog";
+import AccountActionsModal from "../components/accounts/AccountActionsModal";
 import AccountGrid from "../components/accounts/AccountGrid";
 import AccountTable from "../components/accounts/AccountTable";
 import AddAccountDialog from "../components/accounts/AddAccountDialog";
 import RefreshMenuControl from "../components/accounts/RefreshMenuControl";
 import DeviceFingerprintDialog from "../components/accounts/DeviceFingerprintDialog";
+import SelectionCheckbox from "../components/accounts/SelectionCheckbox";
 import ModalDialog from "../components/common/ModalDialog";
 import Pagination from "../components/common/Pagination";
 import AccountErrorDialog from "../components/accounts/AccountErrorDialog";
@@ -45,6 +49,19 @@ import {
   type QuotaSortMetric,
 } from "../utils/accountSort";
 import { isAccountAbnormal } from "../utils/accountStatus";
+import {
+  appendGroupToOrder,
+  buildAccountGroupOptions,
+  loadCustomEmptyGroups,
+  loadGroupOrder,
+  normalizeAccountGroupName,
+  normalizeGroupOrder,
+  removeGroupInOrder,
+  renameGroupInOrder,
+  resolveGroupFilterFallback,
+  saveCustomEmptyGroups,
+  saveGroupOrder,
+} from "../utils/accountGroups";
 import { cn } from "../utils/cn";
 import { isTauri } from "../utils/env";
 import { request as invoke } from "../utils/request";
@@ -84,13 +101,27 @@ function Accounts() {
     updateAccountProjectId,
     autoFetchAccountProjectId,
   } = useAccountStore();
-  const { config } = useConfigStore();
+  const { config, updateConfig } = useConfigStore();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<FilterType>('all');
   const [groupFilterValue, setGroupFilterValue] = useState('all');
+  const [customEmptyGroups, setCustomEmptyGroups] = useState<string[]>(() => loadCustomEmptyGroups());
+  const [groupOrder, setGroupOrder] = useState<string[]>(() => loadGroupOrder());
+  const hasLocalGroupOrderEditRef = useRef(false);
+  const [sortByGroup, setSortByGroup] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('accounts_sort_by_group') !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const [groupEditorAccountIds, setGroupEditorAccountIds] = useState<string[] | null>(null);
   const [isGroupManagerOpen, setIsGroupManagerOpen] = useState(false);
+  const [actionsModalState, setActionsModalState] = useState<{
+    accountId: string;
+    initialView: 'menu' | 'tags';
+  } | null>(null);
   const [importProgress, setImportProgress] = useState<{
     current: number;
     total: number;
@@ -207,15 +238,58 @@ function Accounts() {
     }
   };
 
-  const groupOptions = useMemo(() => {
-    const counts = new Map<string, number>();
-    accounts.forEach((account) => {
-      const group = account.account_group?.trim();
-      if (group) counts.set(group, (counts.get(group) || 0) + 1);
-    });
-    return Array.from(counts, ([name, count]) => ({ name, count }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-  }, [accounts]);
+  const persistCustomEmptyGroups = (next: string[]) => {
+    setCustomEmptyGroups(next);
+    saveCustomEmptyGroups(next);
+  };
+
+  const persistGroupOrder = (nextOrder: string[]) => {
+    const normalized = normalizeGroupOrder(nextOrder);
+    hasLocalGroupOrderEditRef.current = true;
+    setGroupOrder(normalized);
+    saveGroupOrder(normalized);
+    if (config) {
+      void updateConfig((prev) => ({
+        ...prev,
+        account_group_order: normalized,
+      })).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('accounts_sort_by_group', String(sortByGroup));
+    } catch {
+      // ignore storage errors
+    }
+  }, [sortByGroup]);
+
+  useEffect(() => {
+    if (!config) return;
+    const remote = normalizeGroupOrder(config.account_group_order || []);
+    if (remote.length > 0 && !hasLocalGroupOrderEditRef.current) {
+      setGroupOrder(remote);
+      saveGroupOrder(remote);
+    } else if (remote.length === 0 && groupOrder.length > 0 && !hasLocalGroupOrderEditRef.current) {
+      hasLocalGroupOrderEditRef.current = true;
+      void updateConfig((prev) => ({
+        ...prev,
+        account_group_order: groupOrder,
+      })).catch(() => {});
+    }
+  }, [config, groupOrder, updateConfig]);
+
+  const groupOptions = useMemo(
+    () => buildAccountGroupOptions(accounts, customEmptyGroups, groupOrder),
+    [accounts, customEmptyGroups, groupOrder],
+  );
+
+  useEffect(() => {
+    const resolved = resolveGroupFilterFallback(groupFilterValue, groupOptions);
+    if (resolved !== groupFilterValue) {
+      setGroupFilterValue(resolved);
+    }
+  }, [groupFilterValue, groupOptions]);
 
   const groupEditorCurrentGroup = useMemo(() => {
     if (!groupEditorAccountIds?.length) return undefined;
@@ -227,17 +301,56 @@ function Accounts() {
 
   const handleSaveGroup = async (group: string | null) => {
     if (!groupEditorAccountIds?.length) return;
-    await updateAccountGroup(groupEditorAccountIds, group);
+    const normalized = normalizeAccountGroupName(group);
+    await updateAccountGroup(groupEditorAccountIds, normalized);
+    if (normalized) {
+      persistCustomEmptyGroups(
+        customEmptyGroups.filter(item => item.toLocaleLowerCase() !== normalized.toLocaleLowerCase()),
+      );
+      persistGroupOrder(appendGroupToOrder(groupOrder, normalized));
+    }
     showToast(
-      group
-        ? t('accounts.groups.assigned', '已将 {{count}} 个账号移入“{{group}}”', { count: groupEditorAccountIds.length, group })
+      normalized
+        ? t('accounts.groups.assigned', '已将 {{count}} 个账号移入“{{group}}”', { count: groupEditorAccountIds.length, group: normalized })
         : t('accounts.groups.removed', '已将 {{count}} 个账号移出分组', { count: groupEditorAccountIds.length }),
       'success',
     );
   };
 
+  const handleCreateGroup = async (groupName: string, initialAccountIds: string[]) => {
+    const normalized = normalizeAccountGroupName(groupName);
+    if (!normalized) return;
+
+    if (initialAccountIds.length > 0) {
+      await updateAccountGroup(initialAccountIds, normalized);
+      persistCustomEmptyGroups(
+        customEmptyGroups.filter(item => item.toLocaleLowerCase() !== normalized.toLocaleLowerCase()),
+      );
+      persistGroupOrder(appendGroupToOrder(groupOrder, normalized));
+      showToast(
+        t('accounts.groups.created_with_members', '已创建分组“{{group}}”，并移入 {{count}} 个账号', {
+          group: normalized,
+          count: initialAccountIds.length,
+        }),
+        'success',
+      );
+    } else {
+      persistCustomEmptyGroups([...customEmptyGroups, normalized]);
+      persistGroupOrder(appendGroupToOrder(groupOrder, normalized));
+      showToast(
+        t('accounts.groups.created_empty', '已创建空分组“{{group}}”', { group: normalized }),
+        'success',
+      );
+    }
+  };
+
   const handleRenameGroup = async (oldGroup: string, newGroup: string) => {
     const updated = await replaceAccountGroup(oldGroup, newGroup);
+    const nextCustom = customEmptyGroups.map(item =>
+      item.toLocaleLowerCase() === oldGroup.toLocaleLowerCase() ? newGroup : item,
+    );
+    persistCustomEmptyGroups(nextCustom);
+    persistGroupOrder(renameGroupInOrder(groupOrder, oldGroup, newGroup));
     if (groupFilterValue === `group:${encodeURIComponent(oldGroup)}`) {
       setGroupFilterValue(`group:${encodeURIComponent(newGroup)}`);
     }
@@ -249,11 +362,48 @@ function Accounts() {
 
   const handleDeleteGroup = async (group: string) => {
     const updated = await replaceAccountGroup(group, null);
+    persistCustomEmptyGroups(
+      customEmptyGroups.filter(item => item.toLocaleLowerCase() !== group.toLocaleLowerCase()),
+    );
+    persistGroupOrder(removeGroupInOrder(groupOrder, group));
     if (groupFilterValue === `group:${encodeURIComponent(group)}`) {
-      setGroupFilterValue('ungrouped');
+      setGroupFilterValue('all');
     }
     showToast(
       t('accounts.groups.deleted', '已删除分组，{{count}} 个账号已移出', { count: updated }),
+      'success',
+    );
+  };
+
+  const handleUpdateGroupMembers = async (groupName: string, nextMemberIds: string[]) => {
+    const nextSet = new Set(nextMemberIds);
+    const toAdd = accounts
+      .filter(acc => nextSet.has(acc.id) && (acc.account_group?.trim() || '') !== groupName)
+      .map(acc => acc.id);
+    const toRemove = accounts
+      .filter(acc => !nextSet.has(acc.id) && (acc.account_group?.trim() || '') === groupName)
+      .map(acc => acc.id);
+
+    if (toAdd.length > 0) {
+      await updateAccountGroup(toAdd, groupName);
+    }
+    if (toRemove.length > 0) {
+      await updateAccountGroup(toRemove, null);
+    }
+
+    if (nextMemberIds.length === 0) {
+      persistCustomEmptyGroups([...customEmptyGroups, groupName]);
+    } else {
+      persistCustomEmptyGroups(
+        customEmptyGroups.filter(item => item.toLocaleLowerCase() !== groupName.toLocaleLowerCase()),
+      );
+    }
+
+    showToast(
+      t('accounts.groups.members_updated', '已更新分组“{{group}}”成员（当前 {{count}} 个账号）', {
+        group: groupName,
+        count: nextMemberIds.length,
+      }),
       'success',
     );
   };
@@ -401,13 +551,13 @@ function Accounts() {
     setCurrentPage(1);
   }, [viewMode]);
 
-  // 搜索过滤逻辑 (支持邮箱、账号名称和自定义标签/别名)
+  // 搜索过滤逻辑 (支持邮箱、账号名称、分组和自定义标签/别名)
   const searchedAccounts = useMemo(() => {
     const lowQuery = searchQuery.trim().toLowerCase();
     if (!lowQuery) return accounts;
     return accounts.filter(
       (a) =>
-        a.email.toLowerCase().includes(lowQuery) ||
+        (a.email || "").toLowerCase().includes(lowQuery) ||
         (a.name || "").toLowerCase().includes(lowQuery) ||
         (a.account_group || "").toLowerCase().includes(lowQuery) ||
         (a.custom_label || "").toLowerCase().includes(lowQuery) ||
@@ -417,52 +567,80 @@ function Accounts() {
     );
   }, [accounts, searchQuery]);
 
-  // 计算各筛选状态下的数量 (基于搜索结果)
+  // 先应用分组筛选，再统计各订阅/状态数量与过滤列表，确保各筛选胶囊数字与当前分组视图一致
+  const groupFilteredAccounts = useMemo(() => {
+    if (groupFilterValue === 'all') return searchedAccounts;
+    if (groupFilterValue === 'ungrouped') {
+      return searchedAccounts.filter(account => !account.account_group?.trim());
+    }
+    let groupName = '';
+    if (groupFilterValue.startsWith('group:')) {
+      try {
+        groupName = decodeURIComponent(groupFilterValue.slice(6));
+      } catch {
+        return searchedAccounts;
+      }
+    }
+    return searchedAccounts.filter(account => (account.account_group?.trim() || '') === groupName);
+  }, [searchedAccounts, groupFilterValue]);
+
+  // 计算各筛选状态下的数量 (基于搜索和当前分组筛选结果)
   const filterCounts = useMemo(() => {
     return {
-      all: searchedAccounts.length,
-      pro: searchedAccounts.filter((a) => getAccountTier(a) === "pro").length,
-      plus: searchedAccounts.filter((a) => getAccountTier(a) === "plus").length,
-      ultra: searchedAccounts.filter((a) => getAccountTier(a) === "ultra").length,
-      enterprise: searchedAccounts.filter((a) => getAccountTier(a) === "enterprise").length,
-      free: searchedAccounts.filter((a) => getAccountTier(a) === "free").length,
-      abnormal: searchedAccounts.filter(isAccountAbnormal).length,
+      all: groupFilteredAccounts.length,
+      pro: groupFilteredAccounts.filter((a) => getAccountTier(a) === "pro").length,
+      plus: groupFilteredAccounts.filter((a) => getAccountTier(a) === "plus").length,
+      ultra: groupFilteredAccounts.filter((a) => getAccountTier(a) === "ultra").length,
+      enterprise: groupFilteredAccounts.filter((a) => getAccountTier(a) === "enterprise").length,
+      free: groupFilteredAccounts.filter((a) => getAccountTier(a) === "free").length,
+      abnormal: groupFilteredAccounts.filter(isAccountAbnormal).length,
     };
-  }, [searchedAccounts]);
+  }, [groupFilteredAccounts]);
 
   // 过滤和搜索最终结果
   const filteredAccounts = useMemo(() => {
-    const tierFiltered = filter === "all"
-      ? searchedAccounts
-      : filter === "abnormal"
-        ? searchedAccounts.filter(isAccountAbnormal)
-        : searchedAccounts.filter((a) => getAccountTier(a) === filter);
-
-    if (groupFilterValue === 'all') return tierFiltered;
-    if (groupFilterValue === 'ungrouped') {
-      return tierFiltered.filter(account => !account.account_group?.trim());
-    }
-    const groupName = groupFilterValue.startsWith('group:')
-      ? decodeURIComponent(groupFilterValue.slice(6))
-      : '';
-    return tierFiltered.filter(account => account.account_group === groupName);
-  }, [searchedAccounts, filter, groupFilterValue]);
+    if (filter === "all") return groupFilteredAccounts;
+    if (filter === "abnormal") return groupFilteredAccounts.filter(isAccountAbnormal);
+    return groupFilteredAccounts.filter((a) => getAccountTier(a) === filter);
+  }, [groupFilteredAccounts, filter]);
 
   const hasDedicatedArgonGroup = useMemo(
     () => hasAnyDedicatedArgonQuota(filteredAccounts),
     [filteredAccounts],
   );
 
-  const sortedAccounts = useMemo(
-    () => sortAccounts(filteredAccounts, sortState),
-    [filteredAccounts, sortState],
+  const isGroupSortingActive = sortByGroup && groupFilterValue === 'all' && groupOptions.length > 0;
+  const orderedGroupNames = useMemo(
+    () => groupOptions.map((group) => group.name),
+    [groupOptions],
   );
+
+  const sortedAccounts = useMemo(
+    () =>
+      sortAccounts(filteredAccounts, sortState, {
+        sortByGroup: isGroupSortingActive,
+        groupOrder: orderedGroupNames,
+      }),
+    [filteredAccounts, sortState, isGroupSortingActive, orderedGroupNames],
+  );
+
+  const totalPages = useMemo(
+    () => Math.max(1, Math.ceil(sortedAccounts.length / ITEMS_PER_PAGE)),
+    [sortedAccounts.length, ITEMS_PER_PAGE],
+  );
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
 
   // Pagination Logic (applied after global sort across all filtered accounts)
   const paginatedAccounts = useMemo(() => {
-    const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
+    const startIndex = (safeCurrentPage - 1) * ITEMS_PER_PAGE;
     return sortedAccounts.slice(startIndex, startIndex + ITEMS_PER_PAGE);
-  }, [sortedAccounts, currentPage, ITEMS_PER_PAGE]);
+  }, [sortedAccounts, safeCurrentPage, ITEMS_PER_PAGE]);
 
   const handlePageChange = (page: number) => {
     setCurrentPage(page);
@@ -473,6 +651,24 @@ function Accounts() {
     setSelectedIds(new Set());
     setCurrentPage(1);
   }, [filter, groupFilterValue, searchQuery]);
+
+  // 当账号被删除或移出当前筛选视图时，清理失效的选中 ID
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(filteredAccounts.map((a) => a.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [filteredAccounts]);
 
   const handleToggleSelect = (id: string) => {
     const newSet = new Set(selectedIds);
@@ -503,7 +699,7 @@ function Accounts() {
     refreshToken: string,
     proxyOptions?: { proxyId?: string; strictProxy?: boolean }
   ) => {
-    await addAccount(email, refreshToken, proxyOptions);
+    return await addAccount(email, refreshToken, proxyOptions);
   };
 
   const [switchingAccountId, setSwitchingAccountId] = useState<string | null>(
@@ -852,7 +1048,20 @@ function Accounts() {
         (item.token && typeof item.token === 'object' ? item.token.refresh_token : '') ||
         '';
       if (refreshToken && typeof refreshToken === 'string' && refreshToken.startsWith('1//')) {
-        results.push({ email, refresh_token: refreshToken });
+        const accountGroup =
+          typeof item.account_group === 'string' && item.account_group.trim()
+            ? item.account_group.trim()
+            : undefined;
+        const customLabel =
+          typeof item.custom_label === 'string' && item.custom_label.trim()
+            ? item.custom_label.trim()
+            : undefined;
+        results.push({
+          email,
+          refresh_token: refreshToken,
+          ...(accountGroup ? { account_group: accountGroup } : {}),
+          ...(customLabel ? { custom_label: customLabel } : {}),
+        });
       }
     }
     return results;
@@ -972,11 +1181,16 @@ function Accounts() {
     }
   };
 
+  const actionsModalAccount = useMemo(
+    () => (actionsModalState ? accounts.find(a => a.id === actionsModalState.accountId) || null : null),
+    [accounts, actionsModalState],
+  );
+
   return (
     <motion.div
-      initial={{ opacity: 0, y: 10 }}
+      initial={{ opacity: 1, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.2, ease: "easeOut" }}
+      transition={{ duration: 0.18, ease: "easeOut" }}
       className="h-full flex flex-col p-5 gap-4 max-w-7xl mx-auto w-full"
     >
       {/* 测试按钮 - 在最顶部 */}
@@ -1064,7 +1278,27 @@ function Accounts() {
         </div>
 
         {viewMode === "grid" && (
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
+            {paginatedAccounts.length > 0 && (
+              <label
+                className="inline-flex items-center gap-1.5 min-h-[28px] px-2 py-1 rounded-lg border border-gray-200 dark:border-base-300 bg-white dark:bg-base-100 text-[11px] font-medium text-gray-700 dark:text-gray-200 cursor-pointer select-none hover:bg-gray-50 dark:hover:bg-base-200 transition-colors"
+                title={t("accounts.select_all", "全选当前页账号")}
+              >
+                <SelectionCheckbox
+                  checked={
+                    paginatedAccounts.length > 0 &&
+                    paginatedAccounts.every((a) => selectedIds.has(a.id))
+                  }
+                  indeterminate={
+                    paginatedAccounts.some((a) => selectedIds.has(a.id)) &&
+                    !paginatedAccounts.every((a) => selectedIds.has(a.id))
+                  }
+                  onChange={handleToggleAll}
+                  ariaLabel={t("accounts.select_all", "全选当前页账号")}
+                />
+                <span className="hidden sm:inline">{t("accounts.select_page", "全选本页")}</span>
+              </label>
+            )}
             <select
               aria-label={t("accounts.table.quota_sort_target", "Quota sort target")}
               value={sortState.quotaMetric}
@@ -1296,12 +1530,34 @@ function Accounts() {
         <button
           type="button"
           onClick={() => setIsGroupManagerOpen(true)}
-          className="p-2 rounded-lg border border-gray-200 dark:border-base-300 bg-white dark:bg-base-100 text-gray-500 hover:text-sky-600 hover:border-sky-300 dark:hover:border-sky-700 transition-colors"
-          title={t('accounts.groups.manager_title', '管理账号分组')}
-          aria-label={t('accounts.groups.manager_title', '管理账号分组')}
+          className="px-2.5 py-2 rounded-lg border border-gray-200 dark:border-base-300 bg-white dark:bg-base-100 text-gray-700 dark:text-gray-200 hover:text-sky-600 dark:hover:text-sky-400 hover:border-sky-300 dark:hover:border-sky-700 hover:bg-sky-50/70 dark:hover:bg-sky-950/30 transition-colors inline-flex items-center gap-1.5 text-xs font-medium shadow-2xs shrink-0"
+          title={t('accounts.groups.manager_entry_title', '新建 / 管理账号分组')}
+          aria-label={t('accounts.groups.manager_entry_title', '新建 / 管理账号分组')}
         >
-          <FolderTree className="w-4 h-4" />
+          <FolderCog className="w-3.5 h-3.5 text-sky-500" />
+          <span className="hidden xl:inline">{t('accounts.groups.manager_btn', '分组管理')}</span>
         </button>
+
+        {groupOptions.length > 0 && groupFilterValue === 'all' && (
+          <button
+            type="button"
+            onClick={() => {
+              setSortByGroup(prev => !prev);
+              setCurrentPage(1);
+            }}
+            aria-pressed={sortByGroup}
+            className={cn(
+              "px-2.5 py-2 rounded-lg border transition-colors inline-flex items-center gap-1.5 text-xs font-medium shadow-2xs shrink-0",
+              sortByGroup
+                ? "border-sky-400 dark:border-sky-600 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300"
+                : "border-gray-200 dark:border-base-300 bg-white dark:bg-base-100 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-base-200",
+            )}
+            title={t('accounts.groups.sort_by_group_tooltip', '按分组管理中的组别顺序归类排列账号（未分组排在最后）')}
+          >
+            <ArrowDownWideNarrow className="w-3.5 h-3.5 text-sky-500" />
+            <span className="hidden xl:inline">{t('accounts.groups.sort_by_group', '按组排列')}</span>
+          </button>
+        )}
 
         <div className="flex-1 min-w-[8px]" />
 
@@ -1395,6 +1651,17 @@ function Accounts() {
                 defaultValue: "{{count}} selected",
               })}
             </span>
+            {sortedAccounts.length > selectedIds.size && (
+              <button
+                type="button"
+                onClick={() => setSelectedIds(new Set(sortedAccounts.map((a) => a.id)))}
+                className="px-2 py-1 rounded-md text-xs font-medium text-blue-600 dark:text-blue-300 hover:bg-blue-100/70 dark:hover:bg-blue-500/20 transition-colors"
+              >
+                {t("accounts.select_all_filtered", "全选全部 ({{count}})", {
+                  count: sortedAccounts.length,
+                })}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setSelectedIds(new Set())}
@@ -1553,12 +1820,14 @@ function Accounts() {
                 onWarmup={handleWarmup}
                 onUpdateLabel={handleUpdateLabel}
                 onEditGroup={(id) => setGroupEditorAccountIds([id])}
+                onOpenActions={(accountId, initialView) => setActionsModalState({ accountId, initialView })}
                 onViewError={(id: string) => setErrorAccountId(id)}
                 sortState={sortState}
                 hasArgonQuotaGroup={hasDedicatedArgonGroup}
                 onSortToggle={handleSortToggle}
                 onQuotaMetricChange={handleQuotaMetricChange}
                 totalSortedCount={sortedAccounts.length}
+                isGroupSortingActive={isGroupSortingActive}
               />
             </div>
           </div>
@@ -1587,6 +1856,7 @@ function Accounts() {
               onWarmup={handleWarmup}
               onUpdateLabel={handleUpdateLabel}
               onEditGroup={(id) => setGroupEditorAccountIds([id])}
+              onOpenActions={(accountId, initialView) => setActionsModalState({ accountId, initialView })}
               onViewError={(id: string) => setErrorAccountId(id)}
             />
           </div>
@@ -1597,8 +1867,8 @@ function Accounts() {
       {filteredAccounts.length > 0 && (
         <div className="flex-none">
           <Pagination
-            currentPage={currentPage}
-            totalPages={Math.ceil(filteredAccounts.length / ITEMS_PER_PAGE)}
+            currentPage={safeCurrentPage}
+            totalPages={totalPages}
             onPageChange={handlePageChange}
             totalItems={filteredAccounts.length}
             itemsPerPage={ITEMS_PER_PAGE}
@@ -1618,7 +1888,44 @@ function Accounts() {
         onUpdateModelAccess={updateAccountModelAccess}
         onUpdateProjectId={updateAccountProjectId}
         onAutoFetchProjectId={autoFetchAccountProjectId}
+        onEditGroup={(id) => setGroupEditorAccountIds([id])}
       />
+      {actionsModalAccount && actionsModalState && (
+        <AccountActionsModal
+          isOpen={true}
+          onClose={() => setActionsModalState(null)}
+          initialView={actionsModalState.initialView}
+          account={actionsModalAccount}
+          onSwitch={(target) => {
+            setActionsModalState(null);
+            handleSwitch(actionsModalAccount.id, target);
+          }}
+          onWarmup={() => {
+            setActionsModalState(null);
+            handleWarmup(actionsModalAccount.id);
+          }}
+          onViewDevice={() => {
+            setActionsModalState(null);
+            handleViewDevice(actionsModalAccount.id);
+          }}
+          onViewDetails={() => {
+            setActionsModalState(null);
+            handleViewDetails(actionsModalAccount.id);
+          }}
+          onExport={() => {
+            setActionsModalState(null);
+            handleExportOne(actionsModalAccount.id);
+          }}
+          onUpdateLabel={(label) => handleUpdateLabel(actionsModalAccount.id, label)}
+          onOpenGroupEditor={() => setGroupEditorAccountIds([actionsModalAccount.id])}
+          onDelete={() => {
+            setActionsModalState(null);
+            handleDelete(actionsModalAccount.id);
+          }}
+          isSwitching={actionsModalAccount.id === switchingAccountId}
+          isRefreshing={refreshingIds.has(actionsModalAccount.id)}
+        />
+      )}
       <DeviceFingerprintDialog
         account={deviceAccount}
         onClose={() => setDeviceAccount(null)}
@@ -1634,9 +1941,13 @@ function Accounts() {
       <AccountGroupManagerModal
         isOpen={isGroupManagerOpen}
         groups={groupOptions}
+        accounts={accounts}
         onClose={() => setIsGroupManagerOpen(false)}
+        onCreate={handleCreateGroup}
         onRename={handleRenameGroup}
         onDelete={handleDeleteGroup}
+        onUpdateMembers={handleUpdateGroupMembers}
+        onReorderGroups={persistGroupOrder}
       />
 
       <ModalDialog

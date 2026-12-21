@@ -854,6 +854,9 @@ pub struct Account {
     /// [NEW] 运行时 QoS 冷却剩余时间 (秒)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qos_reset_seconds: Option<u64>,
+    /// 保留新版本或官方版本写入的未知字段，避免保存时静默丢失数据
+    #[serde(flatten, default)]
+    pub extra_fields: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Account {
@@ -898,6 +901,7 @@ impl Account {
             account_group: None,
             qos_status: None,
             qos_reset_seconds: None,
+            extra_fields: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1265,6 +1269,10 @@ pub struct DeviceProfileVersion {
 pub struct AccountExportItem {
     pub email: String,
     pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_label: Option<String>,
 }
 
 /// [NEW #3726] 批量导入输入项
@@ -1273,6 +1281,10 @@ pub struct ImportAccountEntry {
     #[serde(default)]
     pub email: Option<String>,
     pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_label: Option<String>,
 }
 
 /// [NEW #3726] 批量导入实时进度事件

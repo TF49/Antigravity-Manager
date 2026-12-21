@@ -301,6 +301,8 @@ export async function warmUpAccount(accountId: string): Promise<string> {
 export interface ExportAccountItem {
     email: string;
     refresh_token: string;
+    account_group?: string;
+    custom_label?: string;
 }
 
 export interface ExportAccountsResponse {
@@ -319,6 +321,10 @@ export async function updateAccountLabel(accountId: string, label: string): Prom
 // 账号分组相关（单选，null 表示移出分组）
 export async function updateAccountGroup(accountId: string, group: string | null): Promise<void> {
     return await invoke('update_account_group', { accountId, group });
+}
+
+export async function batchUpdateAccountGroup(accountIds: string[], group: string | null): Promise<number> {
+    return await invoke('batch_update_account_group', { accountIds, group });
 }
 
 export async function replaceAccountGroup(oldGroup: string, newGroup: string | null): Promise<number> {

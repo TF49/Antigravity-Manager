@@ -300,6 +300,8 @@ export function hasCustomModelPriorities(account: {
 export interface ImportAccountEntry {
     email?: string;
     refresh_token: string;
+    account_group?: string;
+    custom_label?: string;
 }
 
 export interface BatchImportProgress {

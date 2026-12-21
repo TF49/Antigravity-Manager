@@ -259,8 +259,8 @@ export function isSupportedDisplayModel(name: string): boolean {
 
 function summarizeSupportedModels(models: ModelQuota[], key: 'gemini' | 'claude' | 'argon'): { dynamicLabel?: string; supportedModels: string[] } {
     const active = models
-        .map(m => m.name.trim().toLowerCase())
-        .filter(isSupportedDisplayModel);
+        .map(m => (m?.name || '').trim().toLowerCase())
+        .filter(n => n.length > 0 && isSupportedDisplayModel(n));
 
     if (active.length === 0) {
         if (key === 'argon') {

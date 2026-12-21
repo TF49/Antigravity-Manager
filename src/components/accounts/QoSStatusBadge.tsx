@@ -80,7 +80,7 @@ export const QoSStatusBadge: React.FC<QoSStatusBadgeProps> = ({
                                 e.stopPropagation();
                                 onRelease();
                             }}
-                            className="ml-0.5 px-1.5 py-0.2 rounded bg-amber-500 hover:bg-amber-600 active:scale-95 text-white dark:bg-amber-600 dark:hover:bg-amber-500 font-bold text-[9px] shadow-xs transition-all flex items-center gap-0.5 shrink-0 cursor-pointer"
+                            className="ml-0.5 px-1.5 py-0.5 rounded bg-amber-500 hover:bg-amber-600 active:scale-95 text-white dark:bg-amber-600 dark:hover:bg-amber-500 font-bold text-[9px] shadow-xs transition-all flex items-center gap-0.5 shrink-0 cursor-pointer"
                             title={t('accounts.qos.release_tooltip', '点击立即手动移除小黑屋限制，恢复账号正常调度')}
                         >
                             <Unlock className="w-2.5 h-2.5" />

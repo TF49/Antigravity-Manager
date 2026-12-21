@@ -15,7 +15,7 @@ import ClassicAutoSwitch from '../components/settings/ClassicAutoSwitch';
 import { useDebugConsole } from '../stores/useDebugConsole';
 
 import { useTranslation } from 'react-i18next';
-import { isTauri } from '../utils/env';
+import { isMac, isTauri } from '../utils/env';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { emit } from '@tauri-apps/api/event';
 
@@ -2610,7 +2610,9 @@ function Settings() {
 
                 {/* Support Modal */}
                 <div className={`modal ${isSupportModalOpen ? 'modal-open' : ''} z-[100]`}>
-                    <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-8 z-[110]" />
+                    {isTauri() && isMac() && (
+                        <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-8 z-[110]" />
+                    )}
                     <div className="modal-box relative max-w-2xl bg-white dark:bg-base-100 shadow-2xl rounded-3xl p-0 overflow-hidden transform transition-all animate-in fade-in zoom-in-95 duration-300">
                         <div className="flex flex-col items-center p-8">
                             <div className="w-16 h-16 bg-pink-50 dark:bg-pink-900/20 rounded-2xl flex items-center justify-center mb-6 shadow-sm">

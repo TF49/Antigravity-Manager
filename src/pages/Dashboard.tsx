@@ -154,7 +154,7 @@ function Dashboard() {
             const isClaude = modelKey === 'claude';
             if (isClaude) {
                 const hasClaude = a.quota?.models?.some(m => {
-                    const n = m.name.toLowerCase();
+                    const n = (m?.name || '').toLowerCase();
                     return !n.includes('-disabled') && !n.endsWith('_disabled') && !(m as any).disabled && (n.startsWith('claude') || n.startsWith('gpt'));
                 });
                 if (!hasClaude) return null;
@@ -174,7 +174,7 @@ function Dashboard() {
             const isClaude = modelKey === 'claude';
             if (isClaude) {
                 const hasClaude = a.quota?.models?.some(m => {
-                    const n = m.name.toLowerCase();
+                    const n = (m?.name || '').toLowerCase();
                     return !n.includes('-disabled') && !n.endsWith('_disabled') && !(m as any).disabled && (n.startsWith('claude') || n.startsWith('gpt'));
                 });
                 if (!hasClaude) return null;

@@ -3,11 +3,9 @@ import { createPortal } from 'react-dom';
 import { Check, Folder, FolderPlus, Loader2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../utils/cn';
+import type { AccountGroupOption } from '../../utils/accountGroups';
 
-export interface AccountGroupOption {
-    name: string;
-    count: number;
-}
+export type { AccountGroupOption };
 
 interface AccountGroupEditorModalProps {
     isOpen: boolean;
@@ -40,6 +38,17 @@ export default function AccountGroupEditorModal({
         setIsSaving(false);
     }, [isOpen, currentGroup]);
 
+    useEffect(() => {
+        if (!isOpen) return;
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.key === 'Escape' && !isSaving) {
+                onClose();
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [isOpen, isSaving, onClose]);
+
     const normalizedNewGroup = newGroup.trim();
     const duplicateGroup = useMemo(
         () => groups.find(group => group.name.toLocaleLowerCase() === normalizedNewGroup.toLocaleLowerCase()),
@@ -47,6 +56,8 @@ export default function AccountGroupEditorModal({
     );
     const isNewDuplicate = Boolean(normalizedNewGroup && duplicateGroup);
     const effectiveGroup = normalizedNewGroup ? (duplicateGroup?.name || normalizedNewGroup) : selectedGroup;
+    const isMixedInitial = accountCount > 1 && currentGroup === undefined;
+    const isUnchanged = effectiveGroup !== undefined && !isMixedInitial && effectiveGroup === currentGroup && !normalizedNewGroup;
 
     if (!isOpen) return null;
 
@@ -72,7 +83,7 @@ export default function AccountGroupEditorModal({
     };
 
     return createPortal(
-        <div className="modal modal-open z-[150] bg-black/50 backdrop-blur-sm">
+        <div role="dialog" aria-modal="true" className="modal modal-open z-[150]">
             <div className="modal-box w-11/12 max-w-lg bg-white dark:bg-base-100 rounded-2xl shadow-2xl p-0 overflow-hidden border border-gray-100 dark:border-base-200">
                 <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100 dark:border-base-200 bg-gray-50/60 dark:bg-base-200/40">
                     <div className="flex items-center gap-3 min-w-0">
@@ -88,12 +99,24 @@ export default function AccountGroupEditorModal({
                             </p>
                         </div>
                     </div>
-                    <button type="button" onClick={onClose} disabled={isSaving} className="btn btn-sm btn-circle btn-ghost">
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        disabled={isSaving}
+                        className="w-8 h-8 rounded-xl inline-flex items-center justify-center text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-200/70 dark:hover:bg-base-300 transition-colors disabled:opacity-50"
+                        aria-label={t('common.close', '关闭')}
+                    >
                         <X size={18} />
                     </button>
                 </div>
 
                 <div className="p-5 space-y-5 max-h-[65vh] overflow-y-auto">
+                    {isMixedInitial && effectiveGroup === undefined && (
+                        <div className="px-3 py-2 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/40 text-xs text-amber-800 dark:text-amber-300">
+                            {t('accounts.groups.mixed_hint', '所选账号当前分属不同分组，请点选下方目标分组、输入新分组名称，或选择“未分组”。')}
+                        </div>
+                    )}
+
                     <div>
                         <label className="text-xs font-semibold text-gray-700 dark:text-gray-300">
                             {t('accounts.groups.new_group', '新建分组')}
@@ -103,19 +126,23 @@ export default function AccountGroupEditorModal({
                             <input
                                 type="text"
                                 value={newGroup}
-                                maxLength={30}
                                 onChange={(event) => {
                                     setNewGroup(event.target.value);
                                     setError(null);
                                 }}
                                 onKeyDown={(event) => {
-                                    if (event.key === 'Enter' && !isSaving) void handleSave();
+                                    if (event.key === 'Enter' && !isSaving && effectiveGroup !== undefined && !isUnchanged) {
+                                        void handleSave();
+                                    }
                                 }}
                                 placeholder={t('accounts.groups.placeholder', '输入新分组名称')}
                                 className="w-full pl-9 pr-12 py-2.5 rounded-xl border border-gray-200 dark:border-base-300 bg-white dark:bg-base-200 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
                             />
-                            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[10px] text-gray-400">
-                                {newGroup.length}/30
+                            <span className={cn(
+                                'absolute right-3 top-1/2 -translate-y-1/2 text-[10px]',
+                                normalizedNewGroup.length > 30 ? 'text-rose-500 font-bold' : 'text-gray-400',
+                            )}>
+                                {normalizedNewGroup.length}/30
                             </span>
                         </div>
                         {isNewDuplicate && (
@@ -138,6 +165,7 @@ export default function AccountGroupEditorModal({
                                 onClick={() => {
                                     setSelectedGroup(null);
                                     setNewGroup('');
+                                    setError(null);
                                 }}
                                 className={cn(
                                     'w-full flex items-center justify-between px-3 py-2.5 rounded-xl border text-left transition-colors',
@@ -159,6 +187,7 @@ export default function AccountGroupEditorModal({
                                         onClick={() => {
                                             setSelectedGroup(group.name);
                                             setNewGroup('');
+                                            setError(null);
                                         }}
                                         className={cn(
                                             'w-full flex items-center justify-between px-3 py-2.5 rounded-xl border text-left transition-colors',
@@ -185,15 +214,31 @@ export default function AccountGroupEditorModal({
                 </div>
 
                 <div className="flex justify-end gap-2 px-5 py-4 border-t border-gray-100 dark:border-base-200 bg-gray-50/60 dark:bg-base-200/30">
-                    <button type="button" onClick={onClose} disabled={isSaving} className="btn btn-sm btn-ghost">
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        disabled={isSaving}
+                        className="px-4 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-base-200 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-base-300 hover:bg-gray-100 dark:hover:bg-base-300 shadow-2xs transition-all active:scale-[0.98] disabled:opacity-50"
+                    >
                         {t('common.cancel', '取消')}
                     </button>
-                    <button type="button" onClick={() => void handleSave()} disabled={isSaving || effectiveGroup === undefined} className="btn btn-sm bg-sky-600 hover:bg-sky-700 text-white border-none">
+                    <button
+                        type="button"
+                        onClick={() => void handleSave()}
+                        disabled={isSaving || effectiveGroup === undefined || isUnchanged}
+                        className="px-5 py-2 rounded-xl text-xs font-semibold bg-sky-600 hover:bg-sky-700 text-white shadow-sm shadow-sky-600/20 inline-flex items-center justify-center gap-1.5 transition-all active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
                         {isSaving ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}
                         {t('common.save', '保存')}
                     </button>
                 </div>
             </div>
+            <div
+                className="modal-backdrop bg-black/50 backdrop-blur-sm"
+                onClick={() => {
+                    if (!isSaving) onClose();
+                }}
+            />
         </div>,
         document.body,
     );

@@ -17,7 +17,7 @@ interface AccountState {
     fetchAccounts: (silent?: boolean) => Promise<void>;
     fetchCurrentAccount: () => Promise<void>;
     fetchActiveClients: () => Promise<void>;
-    addAccount: (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<void>;
+    addAccount: (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<Account>;
     deleteAccount: (accountId: string) => Promise<void>;
     deleteAccounts: (accountIds: string[]) => Promise<void>;
     switchAccount: (accountId: string, targetIde?: string) => Promise<void>;
@@ -169,9 +169,10 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     addAccount: async (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => {
         set({ loading: true, error: null });
         try {
-            await accountService.addAccount(email, refreshToken, proxyOptions);
+            const added = await accountService.addAccount(email, refreshToken, proxyOptions);
             await get().fetchAccounts();
             set({ loading: false });
+            return added;
         } catch (error) {
             set({ error: String(error), loading: false });
             throw error;
@@ -543,21 +544,25 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     },
 
     updateAccountGroup: async (accountIds: string[], group: string | null) => {
+        if (accountIds.length === 0) return;
         const normalizedGroup = group?.trim() || null;
-        await Promise.all(
-            accountIds.map(accountId => accountService.updateAccountGroup(accountId, normalizedGroup))
-        );
-        const targetIds = new Set(accountIds);
-        set(state => ({
-            accounts: state.accounts.map(account =>
-                targetIds.has(account.id)
-                    ? { ...account, account_group: normalizedGroup || undefined }
-                    : account
-            ),
-            currentAccount: state.currentAccount && targetIds.has(state.currentAccount.id)
-                ? { ...state.currentAccount, account_group: normalizedGroup || undefined }
-                : state.currentAccount,
-        }));
+        try {
+            await accountService.batchUpdateAccountGroup(accountIds, normalizedGroup);
+            const targetIds = new Set(accountIds);
+            set(state => ({
+                accounts: state.accounts.map(account =>
+                    targetIds.has(account.id)
+                        ? { ...account, account_group: normalizedGroup || undefined }
+                        : account
+                ),
+                currentAccount: state.currentAccount && targetIds.has(state.currentAccount.id)
+                    ? { ...state.currentAccount, account_group: normalizedGroup || undefined }
+                    : state.currentAccount,
+            }));
+        } catch (error) {
+            await get().fetchAccounts(true);
+            throw (error instanceof Error ? error : new Error(String(error)));
+        }
     },
 
     replaceAccountGroup: async (oldGroup: string, newGroup: string | null) => {

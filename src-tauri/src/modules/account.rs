@@ -19,7 +19,179 @@ use std::sync::{Mutex, OnceLock, RwLock};
 static ACCOUNT_FILE_LOCKS: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-fn get_account_lock(account_id: &str) -> Arc<Mutex<()>> {
+/// 账号分组旁路文件（account_groups.json）的独立叶子锁。
+/// 锁顺序不变量：持有此锁期间严禁获取 ACCOUNT_INDEX_LOCK 或 ACCOUNT_FILE_LOCKS。
+static ACCOUNT_GROUPS_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+const ACCOUNT_GROUPS_FILE: &str = "account_groups.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AccountGroupsStore {
+    #[serde(default = "default_account_groups_version")]
+    version: u32,
+    #[serde(default)]
+    groups: std::collections::BTreeMap<String, String>,
+}
+
+fn default_account_groups_version() -> u32 {
+    1
+}
+
+impl Default for AccountGroupsStore {
+    fn default() -> Self {
+        Self {
+            version: default_account_groups_version(),
+            groups: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+fn normalize_non_empty_group(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn account_groups_path_for_accounts_dir(accounts_dir: &Path) -> PathBuf {
+    if accounts_dir.file_name().and_then(|n| n.to_str()) == Some(ACCOUNTS_DIR) {
+        if let Some(parent) = accounts_dir.parent() {
+            return parent.join(ACCOUNT_GROUPS_FILE);
+        }
+    }
+    accounts_dir.join(ACCOUNT_GROUPS_FILE)
+}
+
+fn read_account_groups_store_unlocked(path: &Path) -> AccountGroupsStore {
+    if !path.exists() {
+        return AccountGroupsStore::default();
+    }
+    match fs::read_to_string(path) {
+        Ok(content) => serde_json::from_str::<AccountGroupsStore>(&content).unwrap_or_else(|e| {
+            crate::modules::logger::log_warn(&format!(
+                "Failed to parse account_groups.json at {:?}: {}; ignoring corrupted sidecar",
+                path, e
+            ));
+            AccountGroupsStore::default()
+        }),
+        Err(e) => {
+            crate::modules::logger::log_warn(&format!(
+                "Failed to read account_groups.json at {:?}: {}",
+                path, e
+            ));
+            AccountGroupsStore::default()
+        }
+    }
+}
+
+fn write_account_groups_store_unlocked(
+    path: &Path,
+    store: &AccountGroupsStore,
+) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(store)
+        .map_err(|e| format!("failed_to_serialize_account_groups: {}", e))?;
+    crate::utils::fs::write_atomic(path, serialized.as_bytes())
+        .map_err(|e| format!("failed_to_save_account_groups: {}", e))
+}
+
+pub(crate) fn get_persisted_account_group_for_accounts_dir(
+    accounts_dir: &Path,
+    account_id: &str,
+) -> Option<String> {
+    let path = account_groups_path_for_accounts_dir(accounts_dir);
+    let _guard = ACCOUNT_GROUPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let store = read_account_groups_store_unlocked(&path);
+    normalize_non_empty_group(store.groups.get(account_id).map(String::as_str))
+}
+
+pub(crate) fn get_all_persisted_account_groups_for_accounts_dir(
+    accounts_dir: &Path,
+) -> std::collections::BTreeMap<String, String> {
+    let path = account_groups_path_for_accounts_dir(accounts_dir);
+    let _guard = ACCOUNT_GROUPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_account_groups_store_unlocked(&path).groups
+}
+
+/// 将账号分组变更同步写入独立旁路文件 `account_groups.json`，
+/// 防止不含 `account_group` 字段的官方版本重写账号 JSON 时丢失分组。
+pub(crate) fn sync_account_groups_for_accounts_dir(
+    accounts_dir: &Path,
+    updates: &[(String, Option<String>)],
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let path = account_groups_path_for_accounts_dir(accounts_dir);
+    let _guard = ACCOUNT_GROUPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = read_account_groups_store_unlocked(&path);
+    let mut changed = false;
+
+    for (id, group) in updates {
+        let trimmed_id = id.trim();
+        if trimmed_id.is_empty() {
+            continue;
+        }
+        match normalize_non_empty_group(group.as_deref()) {
+            Some(normalized) => {
+                if store.groups.get(trimmed_id).map(String::as_str) != Some(normalized.as_str()) {
+                    store.groups.insert(trimmed_id.to_string(), normalized);
+                    changed = true;
+                }
+            }
+            None => {
+                if store.groups.remove(trimmed_id).is_some() {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if changed {
+        write_account_groups_store_unlocked(&path, &store)?;
+    }
+    Ok(())
+}
+
+/// 仅对旁路文件中尚未记录的账号补种分组（用于从旧账号 JSON 平滑迁移）。
+pub(crate) fn seed_missing_account_groups_for_accounts_dir(
+    accounts_dir: &Path,
+    entries: &[(String, String)],
+) -> Result<usize, String> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let path = account_groups_path_for_accounts_dir(accounts_dir);
+    let _guard = ACCOUNT_GROUPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = read_account_groups_store_unlocked(&path);
+    let mut seeded = 0usize;
+
+    for (id, group) in entries {
+        let trimmed_id = id.trim();
+        if trimmed_id.is_empty() || store.groups.contains_key(trimmed_id) {
+            continue;
+        }
+        if let Some(normalized) = normalize_non_empty_group(Some(group.as_str())) {
+            store.groups.insert(trimmed_id.to_string(), normalized);
+            seeded += 1;
+        }
+    }
+
+    if seeded > 0 {
+        write_account_groups_store_unlocked(&path, &store)?;
+    }
+    Ok(seeded)
+}
+
+fn apply_sidecar_account_group(account_path: &Path, account: &mut Account) {
+    if let Some(accounts_dir) = account_path.parent() {
+        if let Some(sidecar_group) =
+            get_persisted_account_group_for_accounts_dir(accounts_dir, &account.id)
+        {
+            account.account_group = Some(sidecar_group);
+        }
+    }
+}
+
+pub(crate) fn get_account_lock(account_id: &str) -> Arc<Mutex<()>> {
     let mut locks = ACCOUNT_FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     locks
         .entry(account_id.to_string())
@@ -2618,6 +2790,234 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_export_and_import_preserves_account_group_and_custom_label() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let temp_dir =
+            std::env::temp_dir().join(format!("abv_export_group_label_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::env::set_var("ABV_DATA_DIR", &temp_dir);
+
+        let mut acc1 = Account::new(
+            "id-1".to_string(),
+            "one@example.com".to_string(),
+            TokenData::new(
+                "at1".to_string(),
+                "1//refresh-one".to_string(),
+                3600,
+                Some("one@example.com".to_string()),
+                None,
+                None,
+                false,
+                None,
+            ),
+        );
+        acc1.account_group = Some("  主力组  ".to_string());
+        acc1.custom_label = Some("高配,常用".to_string());
+
+        let mut acc2 = Account::new(
+            "id-2".to_string(),
+            "two@example.com".to_string(),
+            TokenData::new(
+                "at2".to_string(),
+                "1//refresh-two".to_string(),
+                3600,
+                Some("two@example.com".to_string()),
+                None,
+                None,
+                false,
+                None,
+            ),
+        );
+        acc2.account_group = Some("   ".to_string());
+        acc2.custom_label = None;
+
+        super::save_account(&acc1).unwrap();
+        super::save_account(&acc2).unwrap();
+        let index = AccountIndex {
+            version: "2.0".to_string(),
+            accounts: vec![
+                AccountSummary {
+                    id: acc1.id.clone(),
+                    email: acc1.email.clone(),
+                    name: None,
+                    disabled: false,
+                    proxy_disabled: false,
+                    protected_models: HashSet::new(),
+                    created_at: acc1.created_at,
+                    last_used: acc1.last_used,
+                },
+                AccountSummary {
+                    id: acc2.id.clone(),
+                    email: acc2.email.clone(),
+                    name: None,
+                    disabled: false,
+                    proxy_disabled: false,
+                    protected_models: HashSet::new(),
+                    created_at: acc2.created_at,
+                    last_used: acc2.last_used,
+                },
+            ],
+            current_account_id: Some(acc1.id.clone()),
+            current_target_ide: None,
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: None,
+            current_acp_account_id: None,
+        };
+        super::save_account_index(&index).unwrap();
+
+        let exported = super::export_accounts_by_ids(&[]).unwrap();
+        assert_eq!(exported.accounts.len(), 2);
+        assert_eq!(exported.accounts[0].email, "one@example.com");
+        assert_eq!(exported.accounts[0].refresh_token, "1//refresh-one");
+        assert_eq!(
+            exported.accounts[0].account_group.as_deref(),
+            Some("主力组")
+        );
+        assert_eq!(
+            exported.accounts[0].custom_label.as_deref(),
+            Some("高配,常用")
+        );
+        assert_eq!(exported.accounts[1].account_group, None);
+        assert_eq!(exported.accounts[1].custom_label, None);
+
+        let json_str = serde_json::to_string_pretty(&exported.accounts).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert!(val[1].get("account_group").is_none());
+        assert!(val[1].get("custom_label").is_none());
+
+        let parsed = super::parse_import_entries_from_str(&json_str);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].account_group.as_deref(), Some("主力组"));
+        assert_eq!(parsed[0].custom_label.as_deref(), Some("高配,常用"));
+        assert_eq!(parsed[1].account_group, None);
+        assert_eq!(parsed[1].custom_label, None);
+
+        let mut target = Account::new(
+            "id-target".to_string(),
+            "one@example.com".to_string(),
+            TokenData::new(
+                "at".to_string(),
+                "1//refresh-one".to_string(),
+                3600,
+                Some("one@example.com".to_string()),
+                None,
+                None,
+                false,
+                None,
+            ),
+        );
+        super::apply_imported_account_metadata(
+            &mut target,
+            parsed[0].account_group.as_deref(),
+            parsed[0].custom_label.as_deref(),
+        );
+        assert_eq!(target.account_group.as_deref(), Some("主力组"));
+        assert_eq!(target.custom_label.as_deref(), Some("高配,常用"));
+
+        super::apply_imported_account_metadata(&mut target, None, None);
+        assert_eq!(target.account_group.as_deref(), Some("主力组"));
+        assert_eq!(target.custom_label.as_deref(), Some("高配,常用"));
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_sidecar_restores_group_and_preserves_unknown_official_fields() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "abv_sidecar_compat_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let accounts_dir = temp_dir.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        std::env::set_var("ABV_DATA_DIR", &temp_dir);
+
+        let mut acc = Account::new(
+            "compat-1".to_string(),
+            "compat@example.com".to_string(),
+            TokenData::new(
+                "at".to_string(),
+                "1//rt".to_string(),
+                3600,
+                Some("compat@example.com".to_string()),
+                None,
+                None,
+                false,
+                None,
+            ),
+        );
+        acc.account_group = Some("核心组".to_string());
+        super::save_account(&acc).unwrap();
+
+        // Seed sidecar (same path used by list_accounts migration).
+        let seeded = super::seed_missing_account_groups_for_accounts_dir(
+            &accounts_dir,
+            &[(acc.id.clone(), "核心组".to_string())],
+        )
+        .unwrap();
+        assert_eq!(seeded, 1);
+
+        // Simulate official 5.0.8 rewriting the account JSON without account_group
+        // and adding a new unknown field.
+        let acc_path = accounts_dir.join("compat-1.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&acc_path).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("account_group");
+        raw.as_object_mut().unwrap().insert(
+            "official_v508_metadata".to_string(),
+            serde_json::json!({ "tier": "ultra", "flag": true }),
+        );
+        std::fs::write(&acc_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        // Loading via real entry point restores account_group from sidecar
+        // and retains the unknown official field.
+        let loaded = super::load_account("compat-1").unwrap();
+        assert_eq!(loaded.account_group.as_deref(), Some("核心组"));
+        assert_eq!(
+            loaded.extra_fields.get("official_v508_metadata"),
+            Some(&serde_json::json!({ "tier": "ultra", "flag": true }))
+        );
+
+        // Saving back preserves BOTH account_group and the unknown official field.
+        super::save_account(&loaded).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&acc_path).unwrap()).unwrap();
+        assert_eq!(saved["account_group"], "核心组");
+        assert_eq!(
+            saved["official_v508_metadata"],
+            serde_json::json!({ "tier": "ultra", "flag": true })
+        );
+
+        // Clearing via sidecar sync removes persisted entry.
+        super::sync_account_groups_for_accounts_dir(
+            &accounts_dir,
+            &[(acc.id.clone(), None)],
+        )
+        .unwrap();
+        assert_eq!(
+            super::get_persisted_account_group_for_accounts_dir(&accounts_dir, "compat-1"),
+            None
+        );
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
 
 /// Global account write lock to prevent corruption during concurrent operations
@@ -3271,7 +3671,8 @@ fn load_account_at_path(account_path: &PathBuf) -> Result<Account, String> {
                 || err_msg.contains("trailing")
             {
                 let mut de = serde_json::Deserializer::from_str(&content);
-                if let Ok(account) = serde::Deserialize::deserialize(&mut de) {
+                if let Ok(mut account) = serde::Deserialize::deserialize(&mut de) {
+                    apply_sidecar_account_group(account_path, &mut account);
                     crate::modules::logger::log_warn(&format!(
                         "Self-healing account JSON at {:?}: recovered valid account data from trailing characters, saving clean file",
                         account_path
@@ -3283,6 +3684,8 @@ fn load_account_at_path(account_path: &PathBuf) -> Result<Account, String> {
             return Err(format!("failed_to_parse_account_data: {}", err_msg));
         }
     };
+
+    apply_sidecar_account_group(account_path, &mut account);
 
     // Self-healing: if subscription_tier is missing or unnormalized, heal it and persist to disk
     if let Some(ref mut quota) = account.quota {
@@ -3568,6 +3971,21 @@ pub fn list_accounts() -> Result<Vec<Account>, String> {
         let _ = save_account_index(&index);
     }
 
+    // Smooth migration: seed any legacy account_group values present in account JSONs
+    // into account_groups.json so future official builds cannot silently wipe them.
+    if let Ok(accounts_dir) = get_accounts_dir() {
+        let seeds: Vec<(String, String)> = accounts
+            .iter()
+            .filter_map(|acc| {
+                normalize_non_empty_group(acc.account_group.as_deref())
+                    .map(|g| (acc.id.clone(), g))
+            })
+            .collect();
+        if let Err(err) = seed_missing_account_groups_for_accounts_dir(&accounts_dir, &seeds) {
+            tracing::warn!("Failed to seed account_groups.json: {}", err);
+        }
+    }
+
     if let Err(error) = crate::modules::token_stats::populate_weekly_usage(&mut accounts) {
         tracing::warn!("Weekly token usage unavailable: {}", error);
     }
@@ -3733,6 +4151,9 @@ pub fn delete_account(account_id: &str) -> Result<(), String> {
         crate::models::OfficialModelCatalog::remove_live_account(&email);
     }
 
+    drop(_lock);
+    let _ = sync_account_groups_for_accounts_dir(&accounts_dir, &[(account_id.to_string(), None)]);
+
     // [FIX #1477] Trigger TokenManager cache cleanup signal
     crate::proxy::server::trigger_account_delete(account_id);
 
@@ -3787,7 +4208,12 @@ pub fn delete_accounts(account_ids: &[String]) -> Result<(), String> {
         index.current_account_id = index.accounts.first().map(|s| s.id.clone());
     }
 
-    save_account_index(&index)
+    save_account_index(&index)?;
+    drop(_lock);
+    let removals: Vec<(String, Option<String>)> =
+        account_ids.iter().map(|id| (id.clone(), None)).collect();
+    let _ = sync_account_groups_for_accounts_dir(&accounts_dir, &removals);
+    Ok(())
 }
 
 /// Reorder account list
@@ -6279,9 +6705,23 @@ pub fn export_accounts_by_ids(
     let mut export_items: Vec<AccountExportItem> = Vec::with_capacity(target_ids.len());
     for id in &target_ids {
         if let Ok(acc) = load_account(id) {
+            let account_group = acc
+                .account_group
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let custom_label = acc
+                .custom_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             export_items.push(AccountExportItem {
                 email: acc.email,
                 refresh_token: acc.token.refresh_token,
+                account_group,
+                custom_label,
             });
         }
     }
@@ -7152,11 +7592,25 @@ pub fn parse_import_entries_from_str(content: &str) -> Vec<crate::models::Import
                 })
                 .map(|s| s.trim().to_string());
 
+            let account_group = item
+                .get("account_group")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let custom_label = item
+                .get("custom_label")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
             if let Some(refresh_token) = rt {
                 if !refresh_token.is_empty() && refresh_token.starts_with("1//") {
                     entries.push(crate::models::ImportAccountEntry {
                         email,
                         refresh_token,
+                        account_group,
+                        custom_label,
                     });
                 }
             }
@@ -7164,6 +7618,27 @@ pub fn parse_import_entries_from_str(content: &str) -> Vec<crate::models::Import
     }
 
     entries
+}
+
+/// 将导入条目中的可选分组与标签规范化后写入账号对象。
+/// 若导入条目未提供对应字段（`None`），则保留账号既有配置。
+pub(crate) fn apply_imported_account_metadata(
+    account: &mut Account,
+    account_group: Option<&str>,
+    custom_label: Option<&str>,
+) {
+    if let Some(group) = crate::commands::normalize_and_validate_account_group(account_group)
+        .ok()
+        .flatten()
+    {
+        account.account_group = Some(group);
+    }
+    if let Some(label) = custom_label
+        .and_then(|raw| crate::commands::normalize_and_validate_account_label(raw).ok())
+        .flatten()
+    {
+        account.custom_label = Some(label);
+    }
 }
 
 /// [NEW #3726] 批量异步高性能导入账号
@@ -7236,6 +7711,8 @@ pub async fn batch_import_accounts_logic(
             async move {
                 let rt = entry.refresh_token.trim().to_string();
                 let hint_email = entry.email.clone();
+                let import_group = entry.account_group.clone();
+                let import_label = entry.custom_label.clone();
 
                 let import_op = async {
                     if rt.is_empty() {
@@ -7327,6 +7804,11 @@ pub async fn batch_import_accounts_logic(
                         .with_oauth_client_key(token_res.oauth_client_key);
                         existing_acc.name = user_info.get_display_name();
                         existing_acc.email = real_email.clone();
+                        apply_imported_account_metadata(
+                            &mut existing_acc,
+                            import_group.as_deref(),
+                            import_label.as_deref(),
+                        );
                         existing_acc.update_last_used();
                         existing_acc
                     } else {
@@ -7347,6 +7829,11 @@ pub async fn batch_import_accounts_logic(
                             token_data,
                         );
                         new_acc.name = user_info.get_display_name();
+                        apply_imported_account_metadata(
+                            &mut new_acc,
+                            import_group.as_deref(),
+                            import_label.as_deref(),
+                        );
                         new_acc
                     };
 
@@ -7371,6 +7858,20 @@ pub async fn batch_import_accounts_logic(
 
                     // 5. 单账号独立写入 accounts/{uuid}.json（零全局锁竞争，同时自动清理同邮箱孤儿文件）
                     save_account(&account)?;
+                    if let Some(group) =
+                        crate::commands::normalize_and_validate_account_group(
+                            import_group.as_deref(),
+                        )
+                        .ok()
+                        .flatten()
+                    {
+                        if let Ok(accounts_dir) = get_accounts_dir() {
+                            let _ = sync_account_groups_for_accounts_dir(
+                                &accounts_dir,
+                                &[(account_id.clone(), Some(group))],
+                            );
+                        }
+                    }
 
                     let summary = crate::models::AccountSummary {
                         id: account.id.clone(),
