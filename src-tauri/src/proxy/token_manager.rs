@@ -74,8 +74,6 @@ fn classify_rate_limit_reason(error_body: &str) -> crate::proxy::rate_limit::Rat
 }
 
 const IMAGE_ACCOUNT_RESELECT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
-/// project_id 探测失败/超时时的回退值
-const DEFAULT_PROJECT_ID: &str = "bamboo-precept-lgxtn";
 /// project_id 探测失败后的负缓存时长
 const PROJECT_ID_NEGATIVE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -844,7 +842,10 @@ impl TokenManager {
                                     .ok()
                                 });
                             if !latest.is_some_and(|t| {
-                                t.refresh_token == refresh_token && !t.has_independent_channel()
+                                t.refresh_token == refresh_token
+                                    && crate::modules::oauth::is_terminal_invalid_grant_for_token(
+                                        &t, &e,
+                                    )
                             }) {
                                 self.invalid_grant_failures.remove(account_id);
                                 return Err(e);
@@ -887,6 +888,21 @@ impl TokenManager {
         }
     }
 
+    fn fallback_project_id_for_account(&self, account_id: &str) -> Option<String> {
+        let entry = self.tokens.get(account_id)?;
+        crate::modules::credential_contract::fallback_project_id_for_email(Some(
+            entry.email.as_str(),
+        ))
+        .map(str::to_owned)
+    }
+
+    fn project_resolution_fallback(
+        fallback: Option<String>,
+        account_id: &str,
+    ) -> Result<String, String> {
+        fallback.ok_or_else(|| format!("账号 {} 缺少可用的 project_id，无法选择该账号", account_id))
+    }
+
     /// 安全解析/探测 project_id，使用账号专属锁 + 双重检查 + 3.5s 超时管控 + 后台写盘
     async fn resolve_project_id_with_timeout(
         &self,
@@ -894,19 +910,21 @@ impl TokenManager {
         access_token: &str,
         account_path: &std::path::Path,
         timeout_duration: std::time::Duration,
-    ) -> String {
+    ) -> Result<String, String> {
+        let fallback_project_id = self.fallback_project_id_for_account(account_id);
+
         // 快速路径：内存中已存在有效 project_id 则直接复用
         if let Some(entry) = self.tokens.get(account_id) {
             if let Some(ref pid) = entry.project_id {
                 let trimmed = pid.trim();
                 if !trimmed.is_empty() {
-                    return trimmed.to_string();
+                    return Ok(trimmed.to_string());
                 }
             }
         }
 
         if self.is_project_id_negatively_cached(account_id) {
-            return DEFAULT_PROJECT_ID.to_string();
+            return Self::project_resolution_fallback(fallback_project_id, account_id);
         }
 
         let resolve_mu = self
@@ -918,19 +936,20 @@ impl TokenManager {
         let token_access_token = access_token.to_string();
         let acct_id = account_id.to_string();
         let write_path = account_path.to_path_buf();
+        let fallback_for_op = fallback_project_id.clone();
 
         let resolve_op = async {
             let _guard = resolve_mu.lock().await;
 
             // 获取锁后进行 Double-Check (含负缓存：等锁期间其他请求可能刚刚探测失败)
             if self.is_project_id_negatively_cached(&acct_id) {
-                return DEFAULT_PROJECT_ID.to_string();
+                return Self::project_resolution_fallback(fallback_for_op.clone(), &acct_id);
             }
             let current_access_token = if let Some(entry) = self.tokens.get(&acct_id) {
                 if let Some(ref pid) = entry.project_id {
                     let trimmed = pid.trim();
                     if !trimmed.is_empty() {
-                        return trimmed.to_string();
+                        return Ok(trimmed.to_string());
                     }
                 }
                 entry.access_token.clone()
@@ -938,10 +957,25 @@ impl TokenManager {
                 token_access_token.clone()
             };
 
-            let fetch_fut = crate::proxy::project_resolver::fetch_project_id(&current_access_token);
+            let fetch_fut = crate::proxy::project_resolver::fetch_project_id_for_account(
+                &current_access_token,
+                Some(&acct_id),
+            );
             match fetch_fut.await {
                 Ok(pid) => {
                     let trimmed = pid.trim().to_string();
+                    if trimmed.is_empty() {
+                        tracing::warn!(
+                            "fetch_project_id 返回空 project_id (账号: {})，按解析失败处理",
+                            acct_id
+                        );
+                        self.project_id_failures
+                            .insert(acct_id.clone(), std::time::Instant::now());
+                        return Self::project_resolution_fallback(
+                            fallback_for_op.clone(),
+                            &acct_id,
+                        );
+                    }
                     self.project_id_failures.remove(&acct_id);
                     if let Some(mut entry) = self.tokens.get_mut(&acct_id) {
                         entry.project_id = Some(trimmed.clone());
@@ -957,32 +991,37 @@ impl TokenManager {
                             tracing::error!("Failed to persist account project ID: {}", error);
                         }
                     });
-                    trimmed
+                    Ok(trimmed)
                 }
                 Err(e) => {
+                    let fallback =
+                        Self::project_resolution_fallback(fallback_for_op.clone(), &acct_id);
                     tracing::warn!(
-                        "fetch_project_id 失败: {} (账号: {})，回退到默认 project_id",
+                        "fetch_project_id 失败: {} (账号: {})，project 解析结果: {:?}",
                         e,
-                        acct_id
+                        acct_id,
+                        fallback.as_ref().map(|pid| pid.as_str())
                     );
                     self.project_id_failures
                         .insert(acct_id.clone(), std::time::Instant::now());
-                    DEFAULT_PROJECT_ID.to_string()
+                    fallback
                 }
             }
         };
 
         match tokio::time::timeout(timeout_duration, resolve_op).await {
-            Ok(pid) => pid,
+            Ok(result) => result,
             Err(_) => {
+                let fallback = Self::project_resolution_fallback(fallback_project_id, account_id);
                 tracing::warn!(
-                    "fetch_project_id 超时 (超过 {:?}) (账号: {})，回退到默认 project_id",
+                    "fetch_project_id 超时 (超过 {:?}) (账号: {})，project 解析结果: {:?}",
                     timeout_duration,
-                    account_id
+                    account_id,
+                    fallback.as_ref().map(|pid| pid.as_str())
                 );
                 self.project_id_failures
                     .insert(account_id.to_string(), std::time::Instant::now());
-                DEFAULT_PROJECT_ID.to_string()
+                fallback
             }
         }
     }
@@ -2359,7 +2398,7 @@ impl TokenManager {
             })
             .unwrap_or_default();
 
-        let forbidden_models: HashSet<String> = account
+        let raw_forbidden_models: Vec<String> = account
             .get("forbidden_models")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -2369,6 +2408,34 @@ impl TokenManager {
                     .collect()
             })
             .unwrap_or_default();
+        let mut forbidden_models: HashSet<String> = HashSet::new();
+        let mut removed_invalid_forbidden: Vec<String> = Vec::new();
+        for scope in raw_forbidden_models {
+            if crate::models::account::is_valid_forbidden_model_scope(&scope) {
+                forbidden_models.insert(scope);
+            } else {
+                removed_invalid_forbidden.push(scope);
+            }
+        }
+        if !removed_invalid_forbidden.is_empty() {
+            removed_invalid_forbidden.sort();
+            tracing::info!(
+                "TokenManager: Self-healing invalid forbidden_models for account {} (removed {:?})",
+                email,
+                removed_invalid_forbidden
+            );
+            if let Err(e) = update_account_json(path, |latest| {
+                crate::models::account::sanitize_forbidden_models_in_json(latest);
+            })
+            .await
+            {
+                tracing::warn!(
+                    "TokenManager: Failed to persist sanitized forbidden_models for {}: {}",
+                    email,
+                    e
+                );
+            }
+        }
 
         // [NEW] 提取最近的配额刷新时间（用于排序优化：刷新时间越近优先级越高）
         let reset_time = self.extract_earliest_reset_time(&account);
@@ -3198,6 +3265,22 @@ impl TokenManager {
         Self::get_model_quota_from_json(account_path, model_name)
     }
 
+    fn ensure_protected_models_array(
+        account_json: &mut serde_json::Value,
+    ) -> Result<&mut Vec<serde_json::Value>, String> {
+        if account_json
+            .get("protected_models")
+            .and_then(|value| value.as_array())
+            .is_none()
+        {
+            account_json["protected_models"] = serde_json::Value::Array(Vec::new());
+        }
+        account_json
+            .get_mut("protected_models")
+            .and_then(|value| value.as_array_mut())
+            .ok_or_else(|| "protected_models is not an array".to_string())
+    }
+
     /// 触发配额保护，限制特定模型 (Issue #621)
     /// 返回 true 如果发生了改变
     async fn trigger_quota_protection(
@@ -3209,12 +3292,8 @@ impl TokenManager {
         threshold: i32,
         model_name: &str,
     ) -> Result<bool, String> {
-        // 1. 初始化 protected_models 数组（如果不存在）
-        if account_json.get("protected_models").is_none() {
-            account_json["protected_models"] = serde_json::Value::Array(Vec::new());
-        }
-
-        let protected_models = account_json["protected_models"].as_array_mut().unwrap();
+        // 1. 初始化 protected_models 数组（如果不存在或非数组）
+        let protected_models = Self::ensure_protected_models_array(account_json)?;
 
         // 2. 检查是否已存在
         if !protected_models
@@ -3234,19 +3313,13 @@ impl TokenManager {
             // 3. 写入磁盘
             let model_name_owned = model_name.to_string();
             update_account_json(account_path, move |latest| {
-                if latest
-                    .get("protected_models")
-                    .and_then(|value| value.as_array())
-                    .is_none()
-                {
-                    latest["protected_models"] = serde_json::Value::Array(Vec::new());
-                }
-                let protected_models = latest["protected_models"].as_array_mut().unwrap();
-                if !protected_models
-                    .iter()
-                    .any(|model| model.as_str() == Some(&model_name_owned))
-                {
-                    protected_models.push(serde_json::Value::String(model_name_owned));
+                if let Ok(protected_models) = Self::ensure_protected_models_array(latest) {
+                    if !protected_models
+                        .iter()
+                        .any(|model| model.as_str() == Some(&model_name_owned))
+                    {
+                        protected_models.push(serde_json::Value::String(model_name_owned));
+                    }
                 }
             })
             .await?;
@@ -4956,6 +5029,10 @@ impl TokenManager {
             .map(|cfg| cfg.quota_protection.enabled)
             .unwrap_or(false);
 
+        let mut attempted: HashSet<String> = HashSet::new();
+        let mut last_error: Option<String> = None;
+        let mut need_update_last_used: Option<(String, std::time::Instant)> = None;
+
         // ===== [FIX #820] 固定账号模式：优先使用指定账号 =====
         let preferred_id = self.preferred_account_id.read().await.clone();
         if !force_rotate {
@@ -5106,24 +5183,39 @@ impl TokenManager {
                                     }
                                 }
 
-                                // 确保有 project_id
+                                // 确保有 project_id；企业账号解析失败时必须回退到池内其他账号
                                 let hot_path_timeout = std::time::Duration::from_millis(3500);
-                                let project_id = self
+                                match self
                                     .resolve_project_id_with_timeout(
                                         &token.account_id,
                                         &token.access_token,
                                         &token.account_path,
                                         hot_path_timeout,
                                     )
-                                    .await;
-
-                                return Ok((
-                                    token.access_token,
-                                    project_id,
-                                    token.email,
-                                    token.account_id,
-                                    0,
-                                ));
+                                    .await
+                                {
+                                    Ok(project_id) => {
+                                        return Ok((
+                                            token.access_token,
+                                            project_id,
+                                            token.email,
+                                            token.account_id,
+                                            0,
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "🔒 Preferred account {} project_id 解析失败: {}，回退到账号池",
+                                            token.email,
+                                            e
+                                        );
+                                        attempted.insert(token.account_id.clone());
+                                        last_error = Some(format!(
+                                            "Preferred account project resolution failed: {}",
+                                            e
+                                        ));
+                                    }
+                                }
                             } else {
                                 if is_rate_limited {
                                     tracing::warn!("🔒 [FIX #820] Preferred account {} is rate-limited, falling back to round-robin", preferred_token.email);
@@ -5148,10 +5240,6 @@ impl TokenManager {
         } else {
             None
         };
-
-        let mut attempted: HashSet<String> = HashSet::new();
-        let mut last_error: Option<String> = None;
-        let mut need_update_last_used: Option<(String, std::time::Instant)> = None;
 
         for attempt in 0..total {
             let rotate = force_rotate || attempt > 0;
@@ -5719,14 +5807,35 @@ impl TokenManager {
 
             // 4. [ENHANCED] 确保有 project_id (使用账号专属锁 + 双重检查 + 3.5s 超时管控)
             let hot_path_timeout = std::time::Duration::from_millis(3500);
-            let project_id = self
+            let project_id = match self
                 .resolve_project_id_with_timeout(
                     &token.account_id,
                     &token.access_token,
                     &token.account_path,
                     hot_path_timeout,
                 )
-                .await;
+                .await
+            {
+                Ok(pid) => pid,
+                Err(e) => {
+                    tracing::warn!(
+                        "Account {} project_id 解析失败: {}，尝试下一个账号",
+                        token.email,
+                        e
+                    );
+                    last_error = Some(e);
+                    attempted.insert(token.account_id.clone());
+                    if let Some(sid) = session_id {
+                        self.abandon_session(sid, &token.account_id);
+                    }
+                    if quota_group != "image_gen"
+                        && matches!(&last_used_account_id, Some((id, _)) if id == &token.account_id)
+                    {
+                        need_update_last_used = Some((String::new(), std::time::Instant::now()));
+                    }
+                    continue;
+                }
+            };
 
             // 【优化】在成功返回前，统一更新 last_used_account（如果需要）
             if let Some((new_account_id, new_time)) = need_update_last_used {
@@ -5803,8 +5912,17 @@ impl TokenManager {
             .await?;
         let project_id = token
             .project_id
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "bamboo-precept-lgxtn".to_string());
+            .as_deref()
+            .map(str::trim)
+            .filter(|pid| !pid.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                crate::modules::credential_contract::fallback_project_id_for_email(Some(
+                    &token.email,
+                ))
+                .map(str::to_owned)
+            })
+            .ok_or_else(|| format!("账号 {} 缺少可用的 project_id", token.email))?;
         Ok((
             token.access_token,
             project_id,
@@ -7911,10 +8029,11 @@ impl TokenManager {
             .await
             .map_err(|e| format!("Invalid refresh token: {}", e))?;
 
-        // 2. 获取项目 ID (Project ID)
+        // 2. 获取项目 ID (Project ID) — 解析失败时保持 None，避免持久化硬编码公共假项目 ID
         let project_id = crate::proxy::project_resolver::fetch_project_id(&token_info.access_token)
             .await
-            .unwrap_or_else(|_| "bamboo-precept-lgxtn".to_string()); // Fallback
+            .ok()
+            .filter(|p| !p.trim().is_empty());
 
         // 3. 委托给 modules::account::add_account 处理 (包含文件写入、索引更新、锁)
         let email_clone = email.to_string();
@@ -7925,17 +8044,18 @@ impl TokenManager {
                 token_info.oauth_client_key.as_deref(),
             );
 
-            let token_data = crate::models::TokenData::new(
+            let mut token_data = crate::models::TokenData::new(
                 token_info.access_token,
                 refresh_token_clone,
                 token_info.expires_in,
                 Some(email_clone.clone()),
-                Some(project_id),
+                project_id,
                 None,       // session_id
                 is_gcp_tos, // 企业或 GCP 客户端自适应开启
                 token_info.id_token,
             )
             .with_oauth_client_key(token_info.oauth_client_key.clone());
+            token_data.normalize_consumer_unified_client();
 
             crate::modules::account::upsert_account(email_clone, None, token_data)
         })
@@ -8307,18 +8427,30 @@ impl TokenManager {
     /// `{contents, generationConfig}`，缺少 `project` / `requestId` / `request` 包装，
     /// 上游恒定返回 `400 INVALID_ARGUMENT (Unknown name "contents")`，
     /// 使 QoS 阶梯探针永远失败、账号刑期只能逐级升级而无法自愈。
-    fn build_probe_envelope(token: &ProxyToken, model: &str) -> serde_json::Value {
+    fn build_probe_envelope(token: &ProxyToken, model: &str) -> Result<serde_json::Value, String> {
         let project_id = token
             .project_id
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
-            .unwrap_or(DEFAULT_PROJECT_ID);
+            .map(str::to_owned)
+            .or_else(|| {
+                crate::modules::credential_contract::fallback_project_id_for_email(Some(
+                    &token.email,
+                ))
+                .map(str::to_owned)
+            })
+            .ok_or_else(|| format!("探针跳过：账号 {} 缺少可用的 project_id", token.email))?;
+        let (official_ua, _) =
+            crate::proxy::mappers::common_utils::resolve_official_fingerprint_for_account(
+                None,
+                Some(&token.email),
+            );
 
-        serde_json::json!({
+        Ok(serde_json::json!({
             "project": project_id,
             "requestId": crate::proxy::mappers::common_utils::build_official_request_id(
-                &format!("qos-probe-{}", token.account_id),
+                &uuid::Uuid::new_v4().to_string(),
                 0,
             ),
             "request": {
@@ -8333,19 +8465,25 @@ impl TokenManager {
                 }
             },
             "model": model,
-            "userAgent": "antigravity"
-        })
+            "userAgent": official_ua
+        }))
     }
 
     async fn send_pure_hello_probe_internal(token: &ProxyToken) -> Result<f64, String> {
         let model = Self::select_probe_model(token)
             .ok_or_else(|| format!("探针跳过：账号 {} 缺少可用模型元数据", token.email))?;
-        let body = Self::build_probe_envelope(token, &model);
+        let body = Self::build_probe_envelope(token, &model)?;
+        let account_track = crate::modules::credential_contract::account_track_header_value(
+            body["project"].as_str(),
+        );
 
-        let client = rquest::Client::builder()
-            .timeout(std::time::Duration::from_millis(8000))
-            .build()
-            .map_err(|e| format!("Client builder error: {}", e))?;
+        let client = if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
+            pool.try_get_effective_client(Some(&token.account_id), 8)
+                .await
+                .map_err(|e| format!("探针跳过：账号 {} 代理配置不可用: {e}", token.email))?
+        } else {
+            crate::utils::http::get_client_for_account(Some(&token.account_id))
+        };
         let hub_ua = crate::modules::hub_version::get_current_hub_user_agent();
 
         // 与主链路共用端点优先级：Daily 主力 → Sandbox 灾备
@@ -8354,15 +8492,20 @@ impl TokenManager {
             let endpoint = format!("{}:streamGenerateContent?alt=sse", base);
             let start = std::time::Instant::now();
 
-            let resp = match client
+            let mut req_builder = client
                 .post(endpoint.as_str())
+                .timeout(std::time::Duration::from_millis(8000))
                 .header("Authorization", format!("Bearer {}", token.access_token))
                 .header("Content-Type", "application/json")
-                .header("User-Agent", hub_ua.clone())
-                .json(&body)
-                .send()
-                .await
-            {
+                .header("User-Agent", hub_ua.clone());
+            if let Some(track) = account_track {
+                req_builder = req_builder.header(
+                    crate::modules::credential_contract::ACCOUNT_TRACK_HEADER,
+                    track,
+                );
+            }
+
+            let resp = match req_builder.json(&body).send().await {
                 Ok(resp) => resp,
                 Err(e) => {
                     // 网络层故障属于端点级问题，换下一个候选端点继续探
@@ -9509,6 +9652,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn load_accounts_self_heals_legacy_columbo403_and_preserves_valid_forbidden_models() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "antigravity-token-manager-test-heal-columbo403-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+
+        let only_garbage_path = accounts_dir.join("acc-columbo.json");
+        let only_garbage_json = serde_json::json!({
+            "id": "acc-columbo",
+            "email": "columbo@example.com",
+            "token": {
+                "access_token": "atk-1",
+                "refresh_token": "rtk-1",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "forbidden_models": ["columbo403-link"],
+            "disabled": false,
+            "proxy_disabled": false,
+            "created_at": now,
+            "last_used": now
+        });
+        std::fs::write(
+            &only_garbage_path,
+            serde_json::to_string_pretty(&only_garbage_json).unwrap(),
+        )
+        .unwrap();
+
+        let mixed_path = accounts_dir.join("acc-mixed.json");
+        let mixed_json = serde_json::json!({
+            "id": "acc-mixed",
+            "email": "mixed@example.com",
+            "token": {
+                "access_token": "atk-2",
+                "refresh_token": "rtk-2",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "forbidden_models": ["columbo403-link", "claude-3-5-sonnet"],
+            "disabled": false,
+            "proxy_disabled": false,
+            "created_at": now,
+            "last_used": now
+        });
+        std::fs::write(
+            &mixed_path,
+            serde_json::to_string_pretty(&mixed_json).unwrap(),
+        )
+        .unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        manager.load_accounts().await.unwrap();
+
+        let t1 = manager
+            .tokens
+            .get("acc-columbo")
+            .expect("acc-columbo loaded");
+        assert!(
+            t1.forbidden_models.is_empty(),
+            "columbo403-link must be stripped from in-memory token: {:?}",
+            t1.forbidden_models
+        );
+        drop(t1);
+
+        let t2 = manager.tokens.get("acc-mixed").expect("acc-mixed loaded");
+        assert_eq!(
+            t2.forbidden_models,
+            HashSet::from(["claude-3-5-sonnet".to_string()])
+        );
+        drop(t2);
+
+        let disk_1: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&only_garbage_path).unwrap()).unwrap();
+        assert!(
+            disk_1.get("forbidden_models").is_none(),
+            "acc-columbo disk JSON must have invalid forbidden_models removed: {}",
+            disk_1
+        );
+
+        let disk_2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mixed_path).unwrap()).unwrap();
+        assert_eq!(
+            disk_2["forbidden_models"],
+            serde_json::json!(["claude-3-5-sonnet"])
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
     async fn test_empty_pool_error_reports_banned_accounts_instead_of_generic_429() {
         // Issue #3919: 全池 banned 后应返回明确的封禁诊断，而非误导性的 "Token pool is empty"
         let tmp_root = std::env::temp_dir().join(format!(
@@ -9727,6 +9963,9 @@ mod tests {
     #[tokio::test]
     async fn project_id_negative_cache_short_circuits_without_waiting_on_locks() {
         let manager = TokenManager::new(PathBuf::new());
+        let mut token = create_test_token("user@gmail.com", Some("PRO"), 1.0, None, Some(100));
+        token.account_id = "acct".to_string();
+        manager.tokens.insert("acct".to_string(), token);
         manager
             .project_id_failures
             .insert("acct".to_string(), std::time::Instant::now());
@@ -9753,8 +9992,140 @@ mod tests {
             ),
         )
         .await
-        .expect("negative cache hit must not block");
-        assert_eq!(pid, DEFAULT_PROJECT_ID);
+        .expect("negative cache hit must not block")
+        .expect("consumer fallback remains available");
+        assert_eq!(
+            pid,
+            crate::modules::credential_contract::CONSUMER_PROJECT_ID
+        );
+    }
+
+    #[tokio::test]
+    async fn project_id_negative_cache_does_not_assign_consumer_project_to_enterprise() {
+        let manager = TokenManager::new(PathBuf::new());
+        let mut token = create_test_token("dev@corp.example", Some("PRO"), 1.0, None, Some(100));
+        token.account_id = "acct".to_string();
+        manager.tokens.insert("acct".to_string(), token);
+        manager
+            .project_id_failures
+            .insert("acct".to_string(), std::time::Instant::now());
+
+        let err = manager
+            .resolve_project_id_with_timeout(
+                "acct",
+                "token",
+                std::path::Path::new("/nonexistent/acct.json"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("enterprise account without project must fail closed");
+        assert!(
+            err.contains("project_id"),
+            "enterprise failure should explain missing project_id: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_account_entry_never_defaults_to_consumer_project() {
+        let manager = TokenManager::new(PathBuf::new());
+        manager
+            .project_id_failures
+            .insert("ghost".to_string(), std::time::Instant::now());
+
+        assert_eq!(manager.fallback_project_id_for_account("ghost"), None);
+        let err = manager
+            .resolve_project_id_with_timeout(
+                "ghost",
+                "token",
+                std::path::Path::new("/nonexistent/ghost.json"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("missing account must not receive consumer project");
+        assert!(err.contains("project_id"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn get_token_skips_enterprise_account_whose_project_resolution_failed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let accounts_dir = temp_dir.path().join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let enterprise_path = accounts_dir.join("ent.json");
+        std::fs::write(&enterprise_path, r#"{"disabled":false}"#).unwrap();
+
+        let manager = TokenManager::new(temp_dir.path().to_path_buf());
+        let mut enterprise =
+            create_test_token("dev@corp.example", Some("PRO"), 1.0, None, Some(100));
+        enterprise.account_id = "ent".to_string();
+        enterprise.account_path = enterprise_path;
+        enterprise
+            .model_quotas
+            .insert("gemini-2.5-flash".to_string(), 100);
+        enterprise
+            .available_models
+            .insert("gemini-2.5-flash".to_string());
+        manager.tokens.insert("ent".to_string(), enterprise);
+        manager
+            .project_id_failures
+            .insert("ent".to_string(), std::time::Instant::now());
+
+        let err = manager
+            .get_token("gemini", false, None, "gemini-2.5-flash")
+            .await
+            .expect_err("enterprise account with unresolved project must not yield a token");
+        assert!(
+            err.to_lowercase().contains("project"),
+            "get_token must surface project resolution failure instead of returning empty project: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_token_falls_back_to_consumer_account_when_enterprise_project_fails() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let accounts_dir = temp_dir.path().join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let enterprise_path = accounts_dir.join("aaa-ent.json");
+        let consumer_path = accounts_dir.join("zzz-consumer.json");
+        std::fs::write(&enterprise_path, r#"{"disabled":false}"#).unwrap();
+        std::fs::write(&consumer_path, r#"{"disabled":false}"#).unwrap();
+
+        let manager = TokenManager::new(temp_dir.path().to_path_buf());
+
+        let mut enterprise =
+            create_test_token("dev@corp.example", Some("PRO"), 1.0, None, Some(100));
+        enterprise.account_id = "aaa-ent".to_string();
+        enterprise.account_path = enterprise_path;
+        enterprise
+            .model_quotas
+            .insert("gemini-2.5-flash".to_string(), 100);
+        enterprise
+            .available_models
+            .insert("gemini-2.5-flash".to_string());
+        manager.tokens.insert("aaa-ent".to_string(), enterprise);
+
+        let mut consumer = create_test_token("user@gmail.com", Some("PRO"), 1.0, None, Some(100));
+        consumer.account_id = "zzz-consumer".to_string();
+        consumer.account_path = consumer_path;
+        consumer.project_id = Some("aicode-consumers".to_string());
+        consumer
+            .model_quotas
+            .insert("gemini-2.5-flash".to_string(), 100);
+        consumer
+            .available_models
+            .insert("gemini-2.5-flash".to_string());
+        manager.tokens.insert("zzz-consumer".to_string(), consumer);
+
+        manager
+            .project_id_failures
+            .insert("aaa-ent".to_string(), std::time::Instant::now());
+
+        let (_, project_id, email, account_id, _) = manager
+            .get_token("gemini", false, None, "gemini-2.5-flash")
+            .await
+            .expect("healthy consumer account should be selected after enterprise project failure");
+        assert_eq!(account_id, "zzz-consumer");
+        assert_eq!(email, "user@gmail.com");
+        assert_eq!(project_id, "aicode-consumers");
     }
 
     #[test]
@@ -14073,10 +14444,10 @@ mod tests {
     /// 裸 {contents, generationConfig} 会被上游 400 拒绝，导致阶梯自愈永远失败。
     #[test]
     fn test_build_probe_envelope_matches_official_shape() {
-        let mut token = create_test_token("probe4@example.com", Some("PRO"), 1.0, None, Some(100));
+        let mut token = create_test_token("probe4@gmail.com", Some("PRO"), 1.0, None, Some(100));
         token.project_id = Some("aicode-consumers".to_string());
 
-        let body = TokenManager::build_probe_envelope(&token, "gemini-3.8-flash-high");
+        let body = TokenManager::build_probe_envelope(&token, "gemini-3.8-flash-high").unwrap();
 
         assert_eq!(body["project"], "aicode-consumers");
         assert_eq!(body["model"], "gemini-3.8-flash-high");
@@ -14104,12 +14475,38 @@ mod tests {
     }
 
     #[test]
-    fn test_build_probe_envelope_falls_back_to_default_project() {
-        let mut token = create_test_token("probe5@example.com", Some("PRO"), 1.0, None, Some(100));
+    fn test_build_probe_envelope_falls_back_to_consumer_project_for_consumer_email() {
+        let mut token = create_test_token("probe5@gmail.com", Some("PRO"), 1.0, None, Some(100));
         token.project_id = None;
 
-        let body = TokenManager::build_probe_envelope(&token, "gemini-3-flash");
-        assert_eq!(body["project"], DEFAULT_PROJECT_ID);
+        let body = TokenManager::build_probe_envelope(&token, "gemini-3-flash").unwrap();
+        assert_eq!(
+            body["project"],
+            crate::modules::credential_contract::CONSUMER_PROJECT_ID
+        );
+        assert_eq!(body["userAgent"], "antigravity");
+    }
+
+    #[test]
+    fn test_build_probe_envelope_uses_jetski_for_enterprise_gcp_project() {
+        let mut token = create_test_token("dev@corp.example", Some("PRO"), 1.0, None, Some(100));
+        token.project_id = Some("corp-gcp-project".to_string());
+
+        let body = TokenManager::build_probe_envelope(&token, "gemini-3-flash").unwrap();
+        assert_eq!(body["project"], "corp-gcp-project");
+        assert_eq!(body["userAgent"], "jetski");
+    }
+
+    #[test]
+    fn test_build_probe_envelope_skips_enterprise_without_project() {
+        let mut token = create_test_token("dev@corp.example", Some("PRO"), 1.0, None, Some(100));
+        token.project_id = None;
+
+        let err = TokenManager::build_probe_envelope(&token, "gemini-3-flash").unwrap_err();
+        assert!(
+            err.contains("project_id"),
+            "enterprise probe without project must be skipped: {err}"
+        );
     }
 
     /// 账号模型清单缓存必须以「长度 + mtime」失效，避免门禁热路径每请求 read+parse。
@@ -16831,5 +17228,25 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_ensure_protected_models_array_handles_missing_null_and_non_array() {
+        let mut missing = serde_json::json!({});
+        let arr = TokenManager::ensure_protected_models_array(&mut missing).unwrap();
+        assert!(arr.is_empty());
+
+        let mut null_val = serde_json::json!({ "protected_models": null });
+        let arr = TokenManager::ensure_protected_models_array(&mut null_val).unwrap();
+        assert!(arr.is_empty());
+
+        let mut wrong_type = serde_json::json!({ "protected_models": "corrupted" });
+        let arr = TokenManager::ensure_protected_models_array(&mut wrong_type).unwrap();
+        assert!(arr.is_empty());
+
+        let mut existing = serde_json::json!({ "protected_models": ["gemini-2.5-pro"] });
+        let arr = TokenManager::ensure_protected_models_array(&mut existing).unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0], "gemini-2.5-pro");
     }
 }

@@ -26,6 +26,7 @@ import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { isArgonModel } from '../../utils/modelCategory';
 import { GroupQuotaCard } from '../accounts/GroupQuotaCard';
 import { useConfigStore } from '../../stores/useConfigStore';
+import { useNowTick } from '../../hooks/useNowTick';
 
 type MiniTab = 'classic' | 'ide' | 'agy' | 'acp' | 'pool';
 
@@ -125,6 +126,7 @@ export default function MiniView() {
     } = useAccountStore();
     const { config, saveConfig, loadConfig } = useConfigStore();
     const { t } = useTranslation();
+    const nowMs = useNowTick();
 
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [isSwitching, setIsSwitching] = useState(false);
@@ -221,13 +223,14 @@ export default function MiniView() {
         return getGroupQuotaSummaries(
             displayedAccount.quota?.quota_groups,
             displayedAccount.quota?.models,
-            tier
+            tier,
+            nowMs
         ).filter((s) => {
             if (s.key !== 'claude') return true;
             if (hideClaude) return false;
             return s.fiveHour != null || s.weekly != null;
         });
-    }, [displayedAccount, tier]);
+    }, [displayedAccount, tier, nowMs]);
 
     const isGroupProtected = (key: 'gemini' | 'claude' | 'argon') => {
         if (!displayedAccount?.protected_models || displayedAccount.protected_models.length === 0)
@@ -424,7 +427,12 @@ export default function MiniView() {
 
             for (const acc of activePool) {
                 const tier = getAccountTier(acc);
-                const summaries = getGroupQuotaSummaries(acc.quota?.quota_groups, acc.quota?.models, tier);
+                const summaries = getGroupQuotaSummaries(
+                    acc.quota?.quota_groups,
+                    acc.quota?.models,
+                    tier,
+                    nowMs
+                );
                 const group = summaries.find((s) => s.key === target);
                 if (!group) continue;
 
@@ -482,7 +490,7 @@ export default function MiniView() {
 
                 if (candResetTime) {
                     const ms = new Date(candResetTime).getTime();
-                    if (!isNaN(ms) && ms > Date.now()) {
+                    if (!isNaN(ms) && ms > nowMs) {
                         if (nearestResetMs === null || ms < nearestResetMs) {
                             nearestResetMs = ms;
                         }
@@ -518,7 +526,7 @@ export default function MiniView() {
             claude: calculateGroupMetrics('claude'),
             argon: calculateGroupMetrics('argon'),
         };
-    }, [activePool, quotaView]);
+    }, [activePool, quotaView, nowMs]);
 
     const renderPoolMetricRow = (
         displayName: string,
@@ -574,7 +582,7 @@ export default function MiniView() {
                 icon={icon}
                 subtitle={subtitle}
                 isWeeklyExhausted={metric.isWeeklyExhausted && metric.percentage <= 0}
-                resetText={metric.nearestReset ? `R: ${formatTimeRemaining(metric.nearestReset)}` : undefined}
+                resetText={metric.nearestReset ? `R: ${formatTimeRemaining(metric.nearestReset, nowMs)}` : undefined}
                 resetTooltip={metric.nearestReset ? `${t('dashboard.nearest_reset', '最近重置')}: ${new Date(metric.nearestReset).toLocaleTimeString()}` : undefined}
             />
         );

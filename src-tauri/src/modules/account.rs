@@ -460,6 +460,250 @@ mod tests {
         std::env::remove_var("ABV_DATA_DIR");
     }
 
+    #[test]
+    fn test_fetch_quota_with_retry_forces_refresh_and_retries_on_401() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::post,
+            Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let mut account = create_probe_test_account("quota-401-retry");
+        account.token.access_token = "stale-token".to_string();
+        account.token.expiry_timestamp = chrono::Utc::now().timestamp() + 3600;
+        account.last_ban_probed_at = Some(chrono::Utc::now().timestamp());
+        save_account(&account).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let account_id_srv = account.id.clone();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let app = Router::new()
+                .route(
+                    "/models",
+                    post(move |headers: HeaderMap| {
+                        let calls = calls_srv.clone();
+                        let account_id = account_id_srv.clone();
+                        async move {
+                            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                            let auth = headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default();
+                            if attempt == 0 {
+                                assert_eq!(auth, "Bearer stale-token");
+                                // Simulate a newer access token becoming available on disk before forced refresh reads it.
+                                let mut latest = load_account(&account_id).unwrap();
+                                latest.token.access_token = "fresh-token".to_string();
+                                save_account(&latest).unwrap();
+                                return (
+                                    StatusCode::UNAUTHORIZED,
+                                    r#"{"error":{"code":401,"status":"UNAUTHENTICATED"}}"#,
+                                )
+                                    .into_response();
+                            }
+                            assert_eq!(auth, "Bearer fresh-token");
+                            axum::Json(serde_json::json!({
+                                "models": {
+                                    "gemini-3.8-flash": {
+                                        "quotaInfo": { "remainingFraction": 0.75 }
+                                    }
+                                }
+                            }))
+                            .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/summary",
+                    post(|| async { axum::Json(serde_json::json!({"groups": []})) }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = rquest::Client::builder().no_proxy().build().unwrap();
+            let health = Arc::new(crate::proxy::upstream::client::EndpointHealthTracker::new(
+                Duration::from_secs(60),
+            ));
+            let models_url = format!("http://{address}/models");
+            let summary_url = format!("http://{address}/summary");
+
+            let quota = tokio::time::timeout(
+                Duration::from_secs(5),
+                fetch_quota_with_retry_ext_with(
+                    &mut account,
+                    false,
+                    |_, _, _, _| {
+                        Box::pin(async { crate::modules::quota::BanProbeOutcome::Healthy })
+                    },
+                    move |access_token, email, project_id, account_id| {
+                        let client = client.clone();
+                        let health = health.clone();
+                        let models_url = models_url.clone();
+                        let summary_url = summary_url.clone();
+                        Box::pin(async move {
+                            crate::modules::quota::fetch_quota_from_endpoints(
+                                &client,
+                                &health,
+                                &[models_url.as_str()],
+                                &[summary_url.as_str()],
+                                &access_token,
+                                &email,
+                                account_id.as_deref(),
+                                project_id,
+                                None,
+                                None,
+                            )
+                            .await
+                        })
+                    },
+                ),
+            )
+            .await
+            .expect("401 retry timed out")
+            .expect("401 must trigger forced refresh and succeed on retry");
+
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(account.token.access_token, "fresh-token");
+            assert_eq!(quota.models.len(), 1);
+            assert_eq!(quota.models[0].percentage, 75);
+
+            server.abort();
+        });
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
+
+    #[test]
+    fn test_quota_429_rate_limit_returns_cached_quota_without_validation_lock() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let mut account = create_probe_test_account("quota-429-fallback");
+        let mut cached_quota = healthy_test_quota();
+        cached_quota.models[0].percentage = 80;
+        account.quota = Some(cached_quota);
+        account.last_ban_probed_at = Some(chrono::Utc::now().timestamp());
+        account.probe_state = Some(crate::models::AccountProbeState::Healthy);
+        save_account(&account).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for rate_limit_err in [
+                crate::error::AppError::Network(
+                    "API Error: 429 Too Many Requests - RESOURCE_EXHAUSTED".to_string(),
+                    Some(429),
+                ),
+                crate::error::AppError::Unknown(
+                    "API Error: 429 Too Many Requests - RESOURCE_EXHAUSTED".to_string(),
+                ),
+            ] {
+                let err_slot = std::sync::Mutex::new(Some(rate_limit_err));
+                let quota = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    fetch_quota_with_retry_ext_with(
+                        &mut account,
+                        false,
+                        |_, _, _, _| {
+                            Box::pin(async { crate::modules::quota::BanProbeOutcome::Healthy })
+                        },
+                        move |_, _, _, _| {
+                            let err = err_slot.lock().unwrap().take().unwrap();
+                            Box::pin(async move { Err(err) })
+                        },
+                    ),
+                )
+                .await
+                .expect("429 quota refresh timed out")
+                .expect("429 rate-limit must fall back to cached quota");
+
+                assert!(!quota.is_forbidden);
+                assert_eq!(quota.models.len(), 1);
+                assert_eq!(quota.models[0].percentage, 80);
+
+                update_account_quota(&account.id, quota).unwrap();
+                let saved = load_account(&account.id).unwrap();
+                assert!(
+                    !saved.validation_blocked,
+                    "429 rate-limit on quota API must never set permanent validation_blocked"
+                );
+                assert!(
+                    !saved.proxy_disabled,
+                    "429 rate-limit on quota API must never disable proxy for a healthy account"
+                );
+                assert_eq!(saved.proxy_disabled_reason, None);
+                assert_eq!(saved.validation_blocked_reason, None);
+                assert_eq!(
+                    saved.probe_state,
+                    Some(crate::models::AccountProbeState::Healthy)
+                );
+                let persisted_quota = saved.quota.as_ref().unwrap();
+                assert!(!persisted_quota.is_forbidden);
+                assert_eq!(persisted_quota.models[0].percentage, 80);
+            }
+
+            // Explicit validation challenge must still persist validation_blocked and fail (not return cached quota).
+            let validation_res = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                fetch_quota_with_retry_ext_with(
+                    &mut account,
+                    false,
+                    |_, _, _, _| {
+                        Box::pin(async { crate::modules::quota::BanProbeOutcome::Healthy })
+                    },
+                    |_, _, _, _| {
+                        Box::pin(async {
+                            Err(crate::error::AppError::Unknown(
+                                "HTTP 429: VALIDATION_REQUIRED - please verify your account"
+                                    .to_string(),
+                            ))
+                        })
+                    },
+                ),
+            )
+            .await
+            .expect("validation refresh timed out");
+            assert!(validation_res.is_err());
+            let blocked = load_account(&account.id).unwrap();
+            assert!(blocked.validation_blocked);
+            assert!(blocked.proxy_disabled);
+        });
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
+
     #[tokio::test]
     async fn test_unknown_probe_preserves_validation_lock_and_cooldown_does_not_recover() {
         let _guard = SHARED_TEST_ENV_LOCK
@@ -550,6 +794,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_healthy_ban_probe_interval_is_staggered_and_deterministic() {
+        let a1 = healthy_ban_probe_interval_secs("acct-alpha");
+        let a2 = healthy_ban_probe_interval_secs("acct-alpha");
+        let b = healthy_ban_probe_interval_secs("acct-beta");
+        let c = healthy_ban_probe_interval_secs("acct-gamma");
+
+        assert_eq!(a1, a2);
+        for v in [a1, b, c] {
+            assert!(
+                (21_600..25_200).contains(&v),
+                "staggered interval must be in [6h, 7h): {v}"
+            );
+        }
+        assert!(
+            !(a1 == b && b == c),
+            "distinct accounts should stagger their ban probe cadence"
+        );
+    }
+
     #[tokio::test]
     async fn test_validation_recovery_requires_authoritative_healthy_probe() {
         let _guard = SHARED_TEST_ENV_LOCK
@@ -629,6 +893,182 @@ mod tests {
             saved.validation_blocked,
             "older Healthy probe must not clear a concurrent lock"
         );
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_quota_with_retry_heals_misclassified_gcp_consumer_account() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let mut token = TokenData::new(
+            "fixture-access".into(),
+            "rt-unified-fixture".into(),
+            3600,
+            Some("unified@example.invalid".into()),
+            Some("bamboo-precept-lgxtn".into()),
+            None,
+            true,
+            None,
+        )
+        .with_oauth_client_key(Some(crate::modules::oauth::BUILTIN_GCP_CLIENT_KEY.into()));
+        let legacy = TokenData::new(
+            "fixture-legacy-access".into(),
+            "rt-legacy-fixture".into(),
+            3600,
+            Some("unified@example.invalid".into()),
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(
+            crate::modules::oauth::BUILTIN_ENTERPRISE_CLIENT_KEY.into(),
+        ));
+        token.merge_authorization(&legacy);
+        let mut account = upsert_account("unified@example.invalid".into(), None, token).unwrap();
+
+        let quota = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_quota_with_retry_ext_with(
+                &mut account,
+                false,
+                |_, _, _, _| Box::pin(async { crate::modules::quota::BanProbeOutcome::Unknown }),
+                |_, _, _, _| {
+                    Box::pin(async {
+                        Ok((
+                            healthy_test_quota(),
+                            Some(crate::proxy::project_resolver::CONSUMER_PROJECT_ID.to_string()),
+                        ))
+                    })
+                },
+            ),
+        )
+        .await
+        .expect("refresh must not deadlock")
+        .unwrap();
+
+        assert!(!quota.is_forbidden);
+        assert_eq!(
+            account.token.project_id.as_deref(),
+            Some("aicode-consumers")
+        );
+        assert_eq!(
+            account.token.oauth_client_key.as_deref(),
+            Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY)
+        );
+        assert!(!account.token.is_gcp_tos);
+
+        let saved = load_account(&account.id).unwrap();
+        assert_eq!(saved.token.project_id.as_deref(), Some("aicode-consumers"));
+        assert_eq!(
+            saved.token.oauth_client_key.as_deref(),
+            Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY)
+        );
+        assert!(!saved.token.is_gcp_tos);
+        let channels = saved.token.channel_tokens.as_ref().unwrap();
+        assert!(!channels.contains_key(crate::modules::oauth::BUILTIN_GCP_CLIENT_KEY));
+        assert!(!channels[crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY].is_gcp_tos);
+        assert_eq!(
+            channels[crate::modules::oauth::BUILTIN_ENTERPRISE_CLIENT_KEY].refresh_token,
+            "rt-legacy-fixture"
+        );
+
+        // Also heal when project_id is already aicode-consumers but client/flag remained stale.
+        let mut stale = saved;
+        stale.token.oauth_client_key = Some(crate::modules::oauth::BUILTIN_GCP_CLIENT_KEY.into());
+        stale.token.is_gcp_tos = true;
+        save_account(&stale).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_quota_with_retry_ext_with(
+                &mut stale,
+                false,
+                |_, _, _, _| Box::pin(async { crate::modules::quota::BanProbeOutcome::Unknown }),
+                |_, _, _, _| {
+                    Box::pin(async {
+                        Ok((
+                            healthy_test_quota(),
+                            Some(crate::proxy::project_resolver::CONSUMER_PROJECT_ID.to_string()),
+                        ))
+                    })
+                },
+            ),
+        )
+        .await
+        .expect("idempotent heal must not deadlock")
+        .unwrap();
+        let rehealed = load_account(&stale.id).unwrap();
+        assert_eq!(
+            rehealed.token.oauth_client_key.as_deref(),
+            Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY)
+        );
+        assert!(!rehealed.token.is_gcp_tos);
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[test]
+    fn test_upsert_account_initializes_isolated_device_profiles_without_polluting_baseline() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let tok_a = TokenData::new(
+            "at-a".into(),
+            "rt-a".into(),
+            3600,
+            Some("alpha@example.invalid".into()),
+            None,
+            None,
+            false,
+            None,
+        );
+        let tok_b = TokenData::new(
+            "at-b".into(),
+            "rt-b".into(),
+            3600,
+            Some("beta@example.invalid".into()),
+            None,
+            None,
+            false,
+            None,
+        );
+
+        let acc_a = upsert_account("alpha@example.invalid".into(), None, tok_a).unwrap();
+        let acc_b = upsert_account("beta@example.invalid".into(), None, tok_b).unwrap();
+
+        let prof_a = acc_a
+            .device_profile
+            .as_ref()
+            .expect("new account A must have auto-generated device profile");
+        let prof_b = acc_b
+            .device_profile
+            .as_ref()
+            .expect("new account B must have auto-generated device profile");
+        assert_ne!(prof_a.machine_id, prof_b.machine_id);
+        assert_ne!(prof_a.dev_device_id, prof_b.dev_device_id);
+        assert_eq!(prof_a.machine_id.len(), 64);
+
+        // Generating or binding a synthetic profile must never seed global device_original.json.
+        let generated = bind_device_profile(&acc_a.id, "generate").unwrap();
+        assert_ne!(generated.dev_device_id, prof_a.dev_device_id);
+        assert!(
+            crate::modules::device::load_global_original().is_none(),
+            "generate mode must not overwrite or seed global original baseline"
+        );
+
+        let custom = crate::modules::device::generate_profile();
+        bind_device_profile_with_profile(&acc_b.id, custom, Some("custom".into())).unwrap();
+        assert!(
+            crate::modules::device::load_global_original().is_none(),
+            "bind_device_profile_with_profile must not seed global original baseline"
+        );
+
         std::env::remove_var("ABV_DATA_DIR");
     }
 
@@ -1642,6 +2082,76 @@ mod tests {
             regular_parse.is_ok(),
             "Healed file should be standard valid JSON"
         );
+    }
+
+    #[test]
+    fn test_load_account_self_heals_legacy_columbo403_and_preserves_real_model_locks() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        // Case 1: healthy account polluted only with legacy HTML ID "columbo403-link"
+        create_account_file(dir.path(), "columbo-only-acc", "columbo@example.com");
+        let only_path = dir.path().join("accounts").join("columbo-only-acc.json");
+        let mut only_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&only_path).unwrap()).unwrap();
+        only_json["forbidden_models"] = serde_json::json!(["columbo403-link"]);
+        fs::write(
+            &only_path,
+            serde_json::to_string_pretty(&only_json).unwrap(),
+        )
+        .unwrap();
+
+        let loaded_only = load_account("columbo-only-acc").expect("load should succeed");
+        assert!(
+            loaded_only.forbidden_models.is_empty(),
+            "legacy columbo403-link must be purged on load: {:?}",
+            loaded_only.forbidden_models
+        );
+        let persisted_only: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&only_path).unwrap()).unwrap();
+        assert!(
+            persisted_only.get("forbidden_models").is_none(),
+            "empty forbidden_models key should be removed from disk: {}",
+            persisted_only
+        );
+
+        // Case 2: disabled account with mixed invalid garbage + legitimate model restriction
+        create_account_file(dir.path(), "columbo-mixed-acc", "mixed@example.com");
+        let mixed_path = dir.path().join("accounts").join("columbo-mixed-acc.json");
+        let mut mixed_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mixed_path).unwrap()).unwrap();
+        mixed_json["disabled"] = serde_json::json!(true);
+        mixed_json["forbidden_models"] = serde_json::json!([
+            "columbo403-link",
+            "gemini-code-assist-user-feedback@google.com",
+            "claude-3-5-sonnet"
+        ]);
+        fs::write(
+            &mixed_path,
+            serde_json::to_string_pretty(&mixed_json).unwrap(),
+        )
+        .unwrap();
+
+        // Also verify calling load_account while holding ACCOUNT_INDEX_LOCK does not deadlock.
+        let loaded_mixed = {
+            let _index_lock = lock_account_file_updates().unwrap();
+            load_account("columbo-mixed-acc").expect("load under index lock must not deadlock")
+        };
+        assert_eq!(
+            loaded_mixed.forbidden_models,
+            HashSet::from(["claude-3-5-sonnet".to_string()])
+        );
+        assert!(loaded_mixed.disabled);
+        let persisted_mixed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mixed_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted_mixed["forbidden_models"],
+            serde_json::json!(["claude-3-5-sonnet"])
+        );
+        assert_eq!(persisted_mixed["disabled"], serde_json::json!(true));
     }
 
     #[test]
@@ -3652,6 +4162,306 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_refresh_all_quotas_background_logic_skips_disabled_accounts() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        create_account_file(dir.path(), "disabled-acc", "disabled@example.com");
+        let mut account = load_account("disabled-acc").unwrap();
+        account.disabled = true;
+        account.disabled_at = Some(1_700_000_000);
+        account.disabled_reason = Some("invalid_grant: Bad Request".to_string());
+        save_account(&account).unwrap();
+
+        let index = AccountIndex {
+            version: "2.0".to_string(),
+            accounts: vec![AccountSummary {
+                id: account.id.clone(),
+                email: account.email.clone(),
+                name: None,
+                disabled: true,
+                proxy_disabled: false,
+                protected_models: HashSet::new(),
+                created_at: account.created_at,
+                last_used: account.last_used,
+            }],
+            current_account_id: None,
+            current_target_ide: None,
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: None,
+            current_acp_account_id: None,
+        };
+        save_account_index(&index).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stats = rt
+            .block_on(super::refresh_all_quotas_background_logic())
+            .unwrap();
+        assert_eq!(
+            stats.total, 0,
+            "background quota refresh must skip permanently disabled accounts"
+        );
+        assert_eq!(stats.failed, 0);
+
+        let reloaded = load_account("disabled-acc").unwrap();
+        assert_eq!(
+            reloaded.disabled_at,
+            Some(1_700_000_000),
+            "background refresh must not touch disabled_at on skipped disabled account"
+        );
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
+
+    #[test]
+    fn test_mark_account_disabled_for_invalid_grant_is_idempotent_and_syncs_index() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        create_account_file(dir.path(), "revoked-acc", "revoked@example.com");
+        let mut account = load_account("revoked-acc").unwrap();
+        let index = AccountIndex {
+            version: "2.0".to_string(),
+            accounts: vec![AccountSummary {
+                id: account.id.clone(),
+                email: account.email.clone(),
+                name: None,
+                disabled: false,
+                proxy_disabled: false,
+                protected_models: HashSet::new(),
+                created_at: account.created_at,
+                last_used: account.last_used,
+            }],
+            current_account_id: None,
+            current_target_ide: None,
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: None,
+            current_acp_account_id: None,
+        };
+        save_account_index(&index).unwrap();
+
+        let err_msg = "Refresh failed: {\"error\": \"invalid_grant\"}";
+        assert!(
+            super::mark_account_disabled_for_invalid_grant(
+                &mut account,
+                err_msg,
+                "token refresh (quota check)"
+            ),
+            "first invalid_grant must disable account and persist"
+        );
+        let original_disabled_at = account.disabled_at.expect("disabled_at must be set");
+        assert!(account.disabled);
+        assert_eq!(
+            account.disabled_reason.as_deref(),
+            Some("invalid_grant: Refresh failed: {\"error\": \"invalid_grant\"}")
+        );
+
+        let synced_index = load_account_index().unwrap();
+        assert!(
+            synced_index.accounts[0].disabled,
+            "accounts.json index must immediately sync disabled=true"
+        );
+
+        // Second call with same invalid_grant reason must be a no-op and keep original disabled_at.
+        account.disabled_at = Some(original_disabled_at - 3600);
+        save_account(&account).unwrap();
+        assert!(
+            !super::mark_account_disabled_for_invalid_grant(
+                &mut account,
+                err_msg,
+                "token refresh (quota check)"
+            ),
+            "repeated invalid_grant with identical reason must skip redundant write"
+        );
+        let reloaded = load_account("revoked-acc").unwrap();
+        assert_eq!(
+            reloaded.disabled_at,
+            Some(original_disabled_at - 3600),
+            "original disabled_at must not be overwritten on repeat invalid_grant"
+        );
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
+
+    #[test]
+    fn reset_expiry_listing_skips_unreadable_files_with_logging_and_falls_back_when_all_fail() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let valid = create_probe_test_account("reset-expiry-valid");
+        let mut index = load_account_index().unwrap();
+        let template = index.accounts[0].clone();
+        for id in ["reset-expiry-corrupt", "reset-expiry-missing"] {
+            let mut summary = template.clone();
+            summary.id = id.to_string();
+            summary.email = format!("{id}@example.com");
+            index.accounts.push(summary);
+        }
+        save_account_index(&index).unwrap();
+        fs::write(
+            dir.path().join("accounts/reset-expiry-corrupt.json"),
+            b"{not valid json",
+        )
+        .unwrap();
+
+        let partial = list_accounts_for_reset_expiry().unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].id, valid.id);
+
+        fs::remove_file(dir.path().join(format!("accounts/{}.json", valid.id))).unwrap();
+        let fallback = list_accounts_for_reset_expiry().unwrap();
+        assert!(fallback.is_empty());
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
+
+    #[test]
+    fn apply_subset_account_order_preserves_non_subset_slots() {
+        let make_summary = |id: &str| AccountSummary {
+            id: id.to_string(),
+            email: format!("{id}@example.com"),
+            name: None,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: HashSet::new(),
+            created_at: 0,
+            last_used: 0,
+        };
+        let existing: Vec<AccountSummary> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(make_summary)
+            .collect();
+
+        // Filtered/paginated subset drag: only slots of "b" and "d" swap, others stay fixed.
+        let subset_reordered = apply_subset_account_order(
+            &existing,
+            &[
+                "d".to_string(),
+                "unknown".to_string(),
+                "b".to_string(),
+                "d".to_string(),
+            ],
+        );
+        let ids: Vec<&str> = subset_reordered.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "d", "c", "b", "e"]);
+
+        // Full reorder still works as expected.
+        let full_reordered = apply_subset_account_order(
+            &existing,
+            &["e", "d", "c", "b", "a"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        );
+        let full_ids: Vec<&str> = full_reordered.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(full_ids, vec!["e", "d", "c", "b", "a"]);
+
+        // Empty or unknown-only subset preserves existing order.
+        let unchanged = apply_subset_account_order(&existing, &["missing".to_string()]);
+        let unchanged_ids: Vec<&str> = unchanged.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(unchanged_ids, vec!["a", "b", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn dual_channel_terminal_invalid_grant_disables_while_non_terminal_preserves() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let mut account = create_probe_test_account("dual-invalid-grant");
+        let legacy = TokenData::new(
+            "legacy-access".into(),
+            "rt-legacy".into(),
+            3600,
+            Some(account.email.clone()),
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(
+            crate::modules::oauth::BUILTIN_ENTERPRISE_CLIENT_KEY.into(),
+        ));
+        account.token.oauth_client_key =
+            Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY.into());
+        account.token.refresh_token = "rt-unified".into();
+        account.token.merge_authorization(&legacy);
+        save_account(&account).unwrap();
+
+        let partial_err = "invalid_grant: Token has been expired or revoked";
+        assert!(
+            !crate::modules::oauth::is_terminal_invalid_grant_for_token(
+                &account.token,
+                partial_err
+            ),
+            "non-terminal invalid_grant on dual-channel account must not disable"
+        );
+
+        let terminal_err = format!(
+            "{} ({}: antigravity_unified, antigravity_enterprise)",
+            partial_err,
+            crate::modules::oauth::ALL_OAUTH_CHANNELS_INVALID_GRANT_MARKER
+        );
+        assert!(
+            crate::modules::oauth::is_terminal_invalid_grant_for_token(
+                &account.token,
+                &terminal_err
+            ),
+            "all-channels invalid_grant must be treated as terminal"
+        );
+        assert!(super::mark_account_disabled_for_invalid_grant(
+            &mut account,
+            &terminal_err,
+            "account switch",
+        ));
+        let reloaded = load_account(&account.id).unwrap();
+        assert!(reloaded.disabled);
+        let index = load_account_index().unwrap();
+        assert!(
+            index
+                .accounts
+                .iter()
+                .find(|s| s.id == account.id)
+                .unwrap()
+                .disabled
+        );
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
 }
 
 /// Global account write lock to prevent corruption during concurrent operations
@@ -4290,6 +5100,24 @@ fn rebuild_index_from_accounts_in_dir(data_dir: &PathBuf) -> Result<AccountIndex
     })
 }
 
+/// 仅在单账号文件锁内重读最新 JSON 并原地清理 `forbidden_models`，
+/// 避免覆盖并发 OAuth 刷新写入的新凭据，同时不获取 `ACCOUNT_INDEX_LOCK` 以杜绝重入死锁。
+fn persist_sanitized_forbidden_models(account_path: &Path, account_id: &str) -> Result<(), String> {
+    let lock = get_account_lock(account_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let raw = fs::read_to_string(account_path)
+        .map_err(|e| format!("failed_to_read_account_data: {}", e))?;
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("failed_to_parse_account_data: {}", e))?;
+    if !crate::models::account::sanitize_forbidden_models_in_json(&mut doc) {
+        return Ok(());
+    }
+    let content = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("failed_to_serialize_account_data: {}", e))?;
+    crate::utils::fs::write_atomic(account_path, content.as_bytes())
+        .map_err(|e| format!("failed_to_save_account_file: {}", e))
+}
+
 /// Load account from a specific path with self-healing support for trailing characters/corrupted suffixes
 fn load_account_at_path(account_path: &PathBuf) -> Result<Account, String> {
     let content = fs::read_to_string(account_path)
@@ -4305,8 +5133,15 @@ fn load_account_at_path(account_path: &PathBuf) -> Result<Account, String> {
                 || err_msg.contains("trailing")
             {
                 let mut de = serde_json::Deserializer::from_str(&content);
-                if let Ok(mut account) = serde::Deserialize::deserialize(&mut de) {
+                if let Ok(mut account) = <Account as serde::Deserialize>::deserialize(&mut de) {
                     apply_sidecar_account_group(account_path, &mut account);
+                    let removed_forbidden = account.sanitize_forbidden_models();
+                    if !removed_forbidden.is_empty() {
+                        crate::modules::logger::log_info(&format!(
+                            "Self-healing invalid forbidden_models for account {} during trailing-data recovery (removed {:?})",
+                            account.email, removed_forbidden
+                        ));
+                    }
                     crate::modules::logger::log_warn(&format!(
                         "Self-healing account JSON at {:?}: recovered valid account data from trailing characters, saving clean file",
                         account_path
@@ -4320,6 +5155,22 @@ fn load_account_at_path(account_path: &PathBuf) -> Result<Account, String> {
     };
 
     apply_sidecar_account_group(account_path, &mut account);
+
+    // Self-healing: purge provably invalid non-model tokens (e.g. legacy HTML ID "columbo403-link")
+    // from forbidden_models while preserving all legitimate model/family 403 locks.
+    let removed_forbidden = account.sanitize_forbidden_models();
+    if !removed_forbidden.is_empty() {
+        crate::modules::logger::log_info(&format!(
+            "Self-healing invalid forbidden_models for account {} (removed {:?})",
+            account.email, removed_forbidden
+        ));
+        if let Err(e) = persist_sanitized_forbidden_models(account_path, &account.id) {
+            crate::modules::logger::log_warn(&format!(
+                "Failed to persist sanitized forbidden_models for {}: {}",
+                account.email, e
+            ));
+        }
+    }
 
     // Self-healing: if subscription_tier is missing or unnormalized, heal it and persist to disk
     if let Some(ref mut quota) = account.quota {
@@ -4529,6 +5380,7 @@ fn save_quota_metadata(account: &Account, project: bool) -> Result<(), String> {
             .token
             .project_id
             .clone_from(&account.token.project_id);
+        latest.token.normalize_consumer_unified_client();
     } else {
         latest.name.clone_from(&account.name);
         let mut index = load_account_index()?;
@@ -4805,6 +5657,74 @@ pub fn list_accounts() -> Result<Vec<Account>, String> {
     Ok(accounts)
 }
 
+fn read_account_for_reset_expiry(path: &Path, account_id: &str) -> Result<Account, String> {
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        match fs::read_to_string(path) {
+            Ok(content) => match serde_json::from_str::<Account>(&content) {
+                Ok(account) => return Ok(account),
+                Err(e) => return Err(format!("account {account_id} parse failed: {e}")),
+            },
+            Err(e) => {
+                last_err = format!("account {account_id} read failed: {e}");
+                if attempt == 0 {
+                    continue;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Read persisted accounts for the background quota-expiry scheduler without
+/// index self-heal writes or weekly token-usage database aggregation.
+pub fn list_accounts_for_reset_expiry() -> Result<Vec<Account>, String> {
+    let data_dir = get_data_dir()?;
+    let index_path = data_dir.join(ACCOUNTS_INDEX);
+    let Ok(raw) = fs::read(&index_path) else {
+        return list_accounts();
+    };
+    let sanitized = sanitize_index_content(&raw);
+    let Ok(index) = serde_json::from_str::<AccountIndex>(&sanitized) else {
+        return list_accounts();
+    };
+
+    let accounts_dir = get_accounts_dir()?;
+    let mut accounts = Vec::with_capacity(index.accounts.len());
+    let mut failed = 0usize;
+    for summary in &index.accounts {
+        let account_path = accounts_dir.join(format!("{}.json", summary.id));
+        match read_account_for_reset_expiry(&account_path, &summary.id) {
+            Ok(account) => accounts.push(account),
+            Err(error) => {
+                failed += 1;
+                crate::modules::logger::log_warn(&format!(
+                    "[ResetExpiry] Skipping unreadable account {} ({}): {}",
+                    summary.id,
+                    account_path.display(),
+                    error
+                ));
+            }
+        }
+    }
+
+    if accounts.is_empty() && !index.accounts.is_empty() {
+        crate::modules::logger::log_warn(&format!(
+            "[ResetExpiry] Failed to load all {} account(s) from index; falling back to list_accounts()",
+            index.accounts.len()
+        ));
+        return list_accounts();
+    }
+    if failed > 0 {
+        crate::modules::logger::log_warn(&format!(
+            "[ResetExpiry] Loaded {} account(s) with {} unreadable file(s) skipped",
+            accounts.len(),
+            failed
+        ));
+    }
+    Ok(accounts)
+}
+
 /// Resolve persisted CLI credentials without changing any client's login state.
 pub fn find_agy_account(accounts: Vec<Account>, refresh_token: &str) -> Result<Account, String> {
     accounts
@@ -4881,6 +5801,7 @@ pub fn upsert_account(
                 ));
                 let mut account = Account::new(account_id.clone(), email.clone(), token);
                 account.name = name.clone();
+                initialize_isolated_device_profile(&mut account);
                 save_account(&account)?;
 
                 if let Some(idx_summary) = index.accounts.iter_mut().find(|s| s.id == account_id) {
@@ -4894,10 +5815,11 @@ pub fn upsert_account(
         }
     }
 
-    // 账号确实不存在，创建新账号
+    // 账号确实不存在，创建新账号并立即分配独立设备指纹
     let account_id = Uuid::new_v4().to_string();
     let mut account = Account::new(account_id.clone(), email.clone(), token);
     account.name = name.clone();
+    initialize_isolated_device_profile(&mut account);
     save_account(&account)?;
 
     index.accounts.push(AccountSummary {
@@ -5031,6 +5953,51 @@ pub fn delete_accounts(account_ids: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Reorder a full account summary list using a reordered subset of IDs.
+///
+/// Accounts not included in `account_ids` stay at their exact original indices,
+/// while the slots originally occupied by `account_ids` are refilled in the new
+/// order. When `account_ids` covers the whole list this is a full reorder; when
+/// dragging within a filtered or paginated view it prevents yanking that subset
+/// to the very top of the global list.
+fn apply_subset_account_order(
+    existing: &[AccountSummary],
+    account_ids: &[String],
+) -> Vec<AccountSummary> {
+    let id_to_summary: std::collections::HashMap<&str, &AccountSummary> = existing
+        .iter()
+        .map(|summary| (summary.id.as_str(), summary))
+        .collect();
+
+    let mut subset_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut ordered_subset: Vec<AccountSummary> = Vec::new();
+    for id in account_ids {
+        if let Some(summary) = id_to_summary.get(id.as_str()) {
+            if subset_set.insert(summary.id.as_str()) {
+                ordered_subset.push((*summary).clone());
+            }
+        }
+    }
+
+    if ordered_subset.is_empty() {
+        return existing.to_vec();
+    }
+
+    let mut cursor = 0usize;
+    existing
+        .iter()
+        .map(|summary| {
+            if subset_set.contains(summary.id.as_str()) {
+                let next = ordered_subset[cursor].clone();
+                cursor += 1;
+                next
+            } else {
+                summary.clone()
+            }
+        })
+        .collect()
+}
+
 /// Reorder account list
 /// Update account order in index file based on provided IDs
 pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
@@ -5039,29 +6006,7 @@ pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
     let mut index = load_account_index()?;
 
-    // Create a map of account ID to summary
-    let id_to_summary: std::collections::HashMap<_, _> = index
-        .accounts
-        .iter()
-        .map(|s| (s.id.clone(), s.clone()))
-        .collect();
-
-    // Rebuild account list with new order
-    let mut new_accounts = Vec::new();
-    for id in account_ids {
-        if let Some(summary) = id_to_summary.get(id) {
-            new_accounts.push(summary.clone());
-        }
-    }
-
-    // Add accounts missing from new order to the end
-    for summary in &index.accounts {
-        if !account_ids.contains(&summary.id) {
-            new_accounts.push(summary.clone());
-        }
-    }
-
-    index.accounts = new_accounts;
+    index.accounts = apply_subset_account_order(&index.accounts, account_ids);
 
     crate::modules::logger::log_info(&format!(
         "Account order updated, {} accounts total",
@@ -5177,9 +6122,9 @@ async fn prepare_account_for_switch(
     let fresh_token = match refresh_switch_view(&account, scope).await {
         Ok(token) => token,
         Err(e) => {
-            if is_account_access_blocked_message(&e)
-                && !(account.token.has_independent_channel() && e.contains("invalid_grant"))
-            {
+            if oauth::is_terminal_invalid_grant_for_token(&account.token, &e) {
+                mark_account_disabled_for_invalid_grant(&mut account, &e, "account switch");
+            } else if is_account_access_blocked_message(&e) && !e.contains("invalid_grant") {
                 persist_validation_block(&mut account, &e).await?;
             }
             return Err(format_switch_refresh_error(&e));
@@ -5188,9 +6133,10 @@ async fn prepare_account_for_switch(
 
     // Persist profile/project changes against the stored primary, not the client view.
     let mut fresh_token = fresh_token;
-    let projected = fresh_token.oauth_client_key != account.token.oauth_client_key;
+    let stored_token = load_account(account_id)?.token;
+    let projected = fresh_token.oauth_client_key != stored_token.oauth_client_key;
     if projected {
-        account.token = load_account(account_id)?.token;
+        account.token = stored_token;
     } else {
         account.token = fresh_token.clone();
         ensure_enterprise_project_ready(&mut account).await?;
@@ -5326,6 +6272,7 @@ async fn ensure_enterprise_project_ready(account: &mut Account) -> Result<(), St
                 account.email, project_id
             ));
             account.token.project_id = Some(project_id);
+            account.token.normalize_consumer_unified_client();
             save_account(account)?;
             Ok(())
         }
@@ -5502,13 +6449,6 @@ fn format_switch_refresh_error(message: &str) -> String {
     format!("Token refresh failed: {}", message)
 }
 
-fn format_rate_limit_block_reason(err: &crate::error::AppError) -> String {
-    format!(
-        "Account is temporarily rate-limited or risk-controlled (RESOURCE_EXHAUSTED). Please cool down and retry later. Raw error: {}",
-        err
-    )
-}
-
 fn bump_system_lock_revision(account: &mut Account) {
     account.system_lock_revision = account.system_lock_revision.saturating_add(1);
 }
@@ -5653,6 +6593,22 @@ pub fn get_device_profiles(account_id: &str) -> Result<DeviceProfiles, String> {
     })
 }
 
+/// Assign a fresh isolated device profile to a newly created/recreated account.
+fn initialize_isolated_device_profile(account: &mut Account) {
+    if account.device_profile.is_some() {
+        return;
+    }
+    let profile = crate::modules::device::generate_profile();
+    account.device_profile = Some(profile.clone());
+    account.device_history.push(DeviceProfileVersion {
+        id: Uuid::new_v4().to_string(),
+        created_at: chrono::Utc::now().timestamp(),
+        label: "auto_generated".to_string(),
+        profile,
+        is_current: true,
+    });
+}
+
 /// Bind device profile and write to storage.json immediately
 pub fn bind_device_profile(account_id: &str, mode: &str) -> Result<DeviceProfile, String> {
     use crate::modules::device;
@@ -5664,7 +6620,11 @@ pub fn bind_device_profile(account_id: &str, mode: &str) -> Result<DeviceProfile
     };
 
     let mut account = load_account(account_id)?;
-    let _ = device::save_global_original(&profile);
+    // Only persist the real host storage profile as global original baseline;
+    // never seed device_original.json with a randomly generated per-account fingerprint.
+    if mode == "capture" {
+        let _ = device::save_global_original(&profile);
+    }
     apply_profile_to_account(&mut account, profile.clone(), Some(mode.to_string()), true)?;
 
     Ok(profile)
@@ -5677,7 +6637,6 @@ pub fn bind_device_profile_with_profile(
     label: Option<String>,
 ) -> Result<DeviceProfile, String> {
     let mut account = load_account(account_id)?;
-    let _ = crate::modules::device::save_global_original(&profile);
     apply_profile_to_account(&mut account, profile.clone(), label, true)?;
 
     Ok(profile)
@@ -6208,12 +7167,12 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
         {
             Ok(t) => t,
             Err(e) => {
-                if e.contains("invalid_grant") && !account.token.has_independent_channel() {
-                    account.disabled = true;
-                    account.disabled_at = Some(chrono::Utc::now().timestamp());
-                    account.disabled_reason = Some(format!("invalid_grant: {}", e));
-                    let _ = save_account(&account);
-                    crate::proxy::server::trigger_account_reload(&account.id);
+                if oauth::is_terminal_invalid_grant_for_token(&account.token, &e) {
+                    mark_account_disabled_for_invalid_grant(
+                        &mut account,
+                        &e,
+                        "token refresh (CLI preflight)",
+                    );
                 }
                 return Err(AppError::OAuth(e));
             }
@@ -6235,12 +7194,12 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
             let new_token = refresh_stored(&account, oauth::RefreshScope::Forced)
                 .await
                 .map_err(|e| {
-                    if e.contains("invalid_grant") && !account.token.has_independent_channel() {
-                        account.disabled = true;
-                        account.disabled_at = Some(chrono::Utc::now().timestamp());
-                        account.disabled_reason = Some(format!("invalid_grant: {}", e));
-                        let _ = save_account(&account);
-                        crate::proxy::server::trigger_account_reload(&account.id);
+                    if oauth::is_terminal_invalid_grant_for_token(&account.token, &e) {
+                        mark_account_disabled_for_invalid_grant(
+                            &mut account,
+                            &e,
+                            "forced refresh (CLI preflight)",
+                        );
                     }
                     AppError::OAuth(e)
                 })?;
@@ -6319,7 +7278,7 @@ async fn probe_validation_recovery_at(account_id: &str, observed_at: i64) -> Res
         &account.token.access_token,
         account.token.project_id.as_deref(),
         Some(account_id),
-        None,
+        Some(account.email.as_str()),
     )
     .await;
     let starting_lock_revision = account.system_lock_revision;
@@ -8034,6 +8993,19 @@ fn probe_transport(
     })
 }
 
+/// Deterministic per-account staggered ban-probe interval (6h + 0..60m offset)
+/// so healthy accounts refreshed together never synchronize their background ban probes.
+pub(crate) fn healthy_ban_probe_interval_secs(account_id: &str) -> i64 {
+    const BASE_SECS: i64 = 21_600;
+    const MAX_STAGGER_SECS: u64 = 3_600;
+    let mut hash: u64 = 14695981039346656037;
+    for byte in account_id.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    BASE_SECS + (hash % MAX_STAGGER_SECS) as i64
+}
+
 fn quota_transport(
     access_token: String,
     email: String,
@@ -8058,6 +9030,66 @@ pub async fn fetch_quota_with_retry_ext(
     fetch_quota_with_retry_ext_with(account, force_probe, probe_transport, quota_transport).await
 }
 
+/// 幂等地将遭遇 OAuth `invalid_grant` 的账号标记为停用并同步 `accounts.json` 索引。
+///
+/// 若账号此前已因同一原因处于 `disabled` 状态，则保留原始 `disabled_at`、跳过重复写盘与重载，
+/// 避免错误日志刷屏和无意义的磁盘 I/O。返回 `true` 表示本次写入了状态变更。
+fn mark_account_disabled_for_invalid_grant(account: &mut Account, err: &str, phase: &str) -> bool {
+    let reason = format!("invalid_grant: {}", err);
+    if account.disabled && account.disabled_reason.as_deref() == Some(reason.as_str()) {
+        modules::logger::log_warn(&format!(
+            "Account {} remains disabled due to invalid_grant during {} (skipping redundant write)",
+            account.email, phase
+        ));
+        return false;
+    }
+
+    modules::logger::log_error(&format!(
+        "Disabling account {} due to invalid_grant during {}",
+        account.email, phase
+    ));
+    let was_disabled = account.disabled;
+    account.disabled = true;
+    if !was_disabled || account.disabled_at.is_none() {
+        account.disabled_at = Some(chrono::Utc::now().timestamp());
+    }
+    account.disabled_reason = Some(reason);
+
+    {
+        // 与 commit_refresh / save_quota_metadata 保持一致的锁序：ACCOUNT_INDEX_LOCK -> get_account_lock
+        let _index_lock = lock_account_file_updates().ok();
+        let _ = save_account(account);
+        if let Ok(mut index) = load_account_index() {
+            if let Some(summary) = index.accounts.iter_mut().find(|a| a.id == account.id) {
+                if !summary.disabled {
+                    summary.disabled = true;
+                    let _ = save_account_index(&index);
+                }
+            }
+        }
+    }
+
+    crate::proxy::server::trigger_account_reload(&account.id);
+    true
+}
+
+fn sync_quota_project_metadata(account: &mut Account, project_id: &Option<String>, context: &str) {
+    let project_changed = project_id.is_some() && *project_id != account.token.project_id;
+    if project_changed {
+        account.token.project_id = project_id.clone();
+    }
+    let client_healed = account.token.normalize_consumer_unified_client();
+    if project_changed || client_healed {
+        modules::logger::log_info(&format!(
+            "Detected {} ({}, client_healed={}), saving...",
+            context, account.email, client_healed
+        ));
+        if let Err(e) = save_quota_metadata(account, true) {
+            modules::logger::log_warn(&format!("Failed to sync project_id: {}", e));
+        }
+    }
+}
+
 async fn fetch_quota_with_retry_ext_with<P, FQ>(
     account: &mut Account,
     force_probe: bool,
@@ -8075,16 +9107,8 @@ where
     let token = match refresh_stored(account, oauth::RefreshScope::Quota).await {
         Ok(t) => t,
         Err(e) => {
-            if e.contains("invalid_grant") && !account.token.has_independent_channel() {
-                modules::logger::log_error(&format!(
-                    "Disabling account {} due to invalid_grant during token refresh (quota check)",
-                    account.email
-                ));
-                account.disabled = true;
-                account.disabled_at = Some(chrono::Utc::now().timestamp());
-                account.disabled_reason = Some(format!("invalid_grant: {}", e));
-                let _ = save_account(account);
-                crate::proxy::server::trigger_account_reload(&account.id);
+            if oauth::is_terminal_invalid_grant_for_token(&account.token, &e) {
+                mark_account_disabled_for_invalid_grant(account, &e, "token refresh (quota check)");
             }
             return Err(AppError::OAuth(e));
         }
@@ -8143,8 +9167,10 @@ where
     // - 强制探测（force_probe = true）：单账号手动刷新、添加新号、批量导入时无条件执行；
     // - 已封禁账号（account.banned）：冷却 1 小时（3600 秒），防止后台定时刷新每几分钟去轰炸 Google 导致 429；
     // - 正常健康账号（!account.banned）：日常后台自动定时刷新只拉轻量配额接口（retrieveUserQuotaSummary），
-    //   探针至少间隔 6 小时（21600 秒）才做一次常规确认。运行时若遭遇封禁，实际请求会当场返回 403 触发禁用，绝不漏判！
+    //   探针按账号错峰间隔 6~7 小时（21600 + 0~3600 秒）才做一次常规确认，避免多号同步齐发。
+    //   运行时若遭遇封禁，实际请求会当场返回 403 触发禁用，绝不漏判！
     let now = chrono::Utc::now().timestamp();
+    let healthy_probe_interval_secs = healthy_ban_probe_interval_secs(&account.id);
     let should_probe = if force_probe {
         true
     } else if account.banned {
@@ -8152,16 +9178,16 @@ where
             .last_ban_probed_at
             .map_or(true, |ts| now.saturating_sub(ts) >= 3600)
     } else if has_non_model_forbidden_lock(account) {
-        account
-            .last_ban_probed_at
-            .map_or(true, |ts| now.saturating_sub(ts) >= 21600)
+        account.last_ban_probed_at.map_or(true, |ts| {
+            now.saturating_sub(ts) >= healthy_probe_interval_secs
+        })
     } else if account.validation_blocked {
         // 验证锁不会因冷却到期自动解除，但到期后允许后台重新探测。
         account.is_validation_reprobe_due(now)
     } else if crate::proxy::config::get_auto_ban_probe_on_quota() {
-        account
-            .last_ban_probed_at
-            .map_or(true, |ts| now.saturating_sub(ts) >= 21600)
+        account.last_ban_probed_at.map_or(true, |ts| {
+            now.saturating_sub(ts) >= healthy_probe_interval_secs
+        })
     } else {
         false
     };
@@ -8209,18 +9235,9 @@ where
     )
     .await;
 
-    // Capture potentially updated project_id and save
+    // Capture potentially updated project_id and heal misclassified 884 consumer accounts
     if let Ok((ref _q, ref project_id)) = result {
-        if project_id.is_some() && *project_id != account.token.project_id {
-            modules::logger::log_info(&format!(
-                "Detected project_id update ({}), saving...",
-                account.email
-            ));
-            account.token.project_id = project_id.clone();
-            if let Err(e) = save_quota_metadata(account, true) {
-                modules::logger::log_warn(&format!("Failed to sync project_id: {}", e));
-            }
-        }
+        sync_quota_project_metadata(account, project_id, "project_id update");
     }
 
     // 3. Handle 401 error
@@ -8236,16 +9253,12 @@ where
                 let new_token = match refresh_stored(account, oauth::RefreshScope::Forced).await {
                     Ok(t) => t,
                     Err(e) => {
-                        if e.contains("invalid_grant") && !account.token.has_independent_channel() {
-                            modules::logger::log_error(&format!(
-                                "Disabling account {} due to invalid_grant during forced refresh (quota check)",
-                                account.email
-                            ));
-                            account.disabled = true;
-                            account.disabled_at = Some(chrono::Utc::now().timestamp());
-                            account.disabled_reason = Some(format!("invalid_grant: {}", e));
-                            let _ = save_account(account);
-                            crate::proxy::server::trigger_account_reload(&account.id);
+                        if oauth::is_terminal_invalid_grant_for_token(&account.token, &e) {
+                            mark_account_disabled_for_invalid_grant(
+                                account,
+                                &e,
+                                "forced refresh (quota check)",
+                            );
                         }
                         return Err(AppError::OAuth(e));
                     }
@@ -8262,16 +9275,13 @@ where
                     )
                     .await;
 
-                // Also handle project_id saving during retry
+                // Also handle project_id saving and consumer-track healing during retry
                 if let Ok((ref _q, ref project_id)) = retry_result {
-                    if project_id.is_some() && *project_id != account.token.project_id {
-                        modules::logger::log_info(&format!(
-                            "Detected update of project_id after retry ({}), saving...",
-                            account.email
-                        ));
-                        account.token.project_id = project_id.clone();
-                        let _ = save_quota_metadata(account, true);
-                    }
+                    sync_quota_project_metadata(
+                        account,
+                        project_id,
+                        "update of project_id after retry",
+                    );
                 }
 
                 if let Err(AppError::Network(_, status)) = retry_result {
@@ -8300,13 +9310,13 @@ where
                             persist_validation_block(account, &e.to_string())
                                 .await
                                 .map_err(crate::error::AppError::Account)?;
+                            return Err(e);
                         }
+                        // 配额接口 429 / RESOURCE_EXHAUSTED 属于上游临时限流，绝不能写入持久化的
+                        // validation_blocked 系统锁或将账号踢出反代池；有旧快照时直接回退缓存。
                         if let Some(cached) = recover_cached_quota_on_rate_limit(account, &e) {
-                            persist_validation_block(account, &format_rate_limit_block_reason(&e))
-                                .await
-                                .map_err(crate::error::AppError::Account)?;
                             modules::logger::log_warn(&format!(
-                                "Quota API rate-limited for {}, using cached model list as fallback",
+                                "Quota API rate-limited for {}, using cached model list as fallback without setting validation lock",
                                 account.email
                             ));
                             return Ok(cached);
@@ -8332,13 +9342,13 @@ where
                 persist_validation_block(account, &e.to_string())
                     .await
                     .map_err(crate::error::AppError::Account)?;
+                return Err(e);
             }
+            // 配额接口 429 / RESOURCE_EXHAUSTED 属于上游临时限流，绝不能写入持久化的
+            // validation_blocked 系统锁或将账号踢出反代池；有旧快照时直接回退缓存。
             if let Some(cached) = recover_cached_quota_on_rate_limit(account, &e) {
-                persist_validation_block(account, &format_rate_limit_block_reason(&e))
-                    .await
-                    .map_err(crate::error::AppError::Account)?;
                 modules::logger::log_warn(&format!(
-                    "Quota API rate-limited for {}, using cached model list as fallback",
+                    "Quota API rate-limited for {}, using cached model list as fallback without setting validation lock",
                     account.email
                 ));
                 return Ok(cached);
@@ -8386,19 +9396,27 @@ pub(crate) fn compute_refresh_slot_delays_ms(
     (initial_ms, post_ms)
 }
 
-/// Core logic to batch refresh all account quotas (decoupled from Tauri status)
+/// Core logic to batch refresh all account quotas (manual forced re-sync, includes disabled accounts)
 pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
-    refresh_quotas_internal(None).await
+    refresh_quotas_internal(None, true).await
+}
+
+/// Background batch quota refresh (skips permanently disabled accounts such as OAuth `invalid_grant`)
+pub async fn refresh_all_quotas_background_logic() -> Result<RefreshStats, String> {
+    refresh_quotas_internal(None, false).await
 }
 
 /// Refresh quota only for the explicitly specified account IDs (never touches other pool accounts)
 pub async fn refresh_accounts_quotas_by_ids(
     account_ids: &[String],
 ) -> Result<RefreshStats, String> {
-    refresh_quotas_internal(Some(account_ids)).await
+    refresh_quotas_internal(Some(account_ids), true).await
 }
 
-async fn refresh_quotas_internal(target_ids: Option<&[String]>) -> Result<RefreshStats, String> {
+async fn refresh_quotas_internal(
+    target_ids: Option<&[String]>,
+    include_disabled: bool,
+) -> Result<RefreshStats, String> {
     use futures::stream::{self, StreamExt};
     let start = std::time::Instant::now();
 
@@ -8454,9 +9472,17 @@ async fn refresh_quotas_internal(target_ids: Option<&[String]>) -> Result<Refres
                 }
             }
 
-            // [MOD] Now we allow refreshing disabled and proxy_disabled accounts
-            // to support forced re-sync from UI.
-            //
+            // 后台自动刷新/启动刷新/定时任务跳过已停用账号（例如 OAuth invalid_grant，
+            // 未重新授权前不可能自愈，避免每周期反复请求 Google OAuth、覆写 disabled_at 与刷屏日志）；
+            // 手动全量刷新与按 ID 显式刷新仍保留 include_disabled = true 以支持 UI 强制重同步。
+            if !include_disabled && account.disabled {
+                crate::modules::logger::log_info(&format!(
+                    "  - Skipping {} (disabled account in background refresh)",
+                    account.email
+                ));
+                return false;
+            }
+
             // 验证锁在冷却期内不重复探测；冷却到期后必须重新探测，
             // 但不会仅因时间到期就解除锁或放行账号。
             if account.validation_blocked {
@@ -8625,15 +9651,14 @@ async fn check_and_trigger_warmup_for_accounts(
         Err(_) => return,
     };
 
+    let now_ts = chrono::Utc::now().timestamp();
     let candidate_accounts: Vec<crate::models::Account> = accounts
         .into_iter()
         .filter(|account| {
             target_ids
                 .as_ref()
                 .is_none_or(|set| set.contains(&account.id))
-                && !account.disabled
-                && !account.proxy_disabled
-                && !account.banned
+                && crate::modules::quota::is_account_eligible_for_warmup(account, now_ts)
         })
         .collect();
 
@@ -8891,7 +9916,7 @@ pub async fn batch_import_accounts_logic(
 
                     // 4. 构造 TokenData 与 Account（若为既有账号，保留原有偏好与配额数据原地更新，杜绝重复凭据文件！）
                     let mut account = if let Ok(mut existing_acc) = load_account(&account_id) {
-                        existing_acc.token = crate::models::TokenData::new(
+                        let mut token_data = crate::models::TokenData::new(
                             token_res.access_token,
                             rt,
                             token_res.expires_in,
@@ -8902,6 +9927,8 @@ pub async fn batch_import_accounts_logic(
                             token_res.id_token,
                         )
                         .with_oauth_client_key(token_res.oauth_client_key);
+                        token_data.normalize_consumer_unified_client();
+                        existing_acc.token = token_data;
                         existing_acc.name = user_info.get_display_name();
                         existing_acc.email = real_email.clone();
                         apply_imported_account_metadata(
@@ -8912,7 +9939,7 @@ pub async fn batch_import_accounts_logic(
                         existing_acc.update_last_used();
                         existing_acc
                     } else {
-                        let token_data = crate::models::TokenData::new(
+                        let mut token_data = crate::models::TokenData::new(
                             token_res.access_token,
                             rt,
                             token_res.expires_in,
@@ -8923,6 +9950,7 @@ pub async fn batch_import_accounts_logic(
                             token_res.id_token,
                         )
                         .with_oauth_client_key(token_res.oauth_client_key);
+                        token_data.normalize_consumer_unified_client();
                         let mut new_acc = crate::models::Account::new(
                             account_id.clone(),
                             real_email.clone(),
@@ -8934,6 +9962,7 @@ pub async fn batch_import_accounts_logic(
                             import_group.as_deref(),
                             import_label.as_deref(),
                         );
+                        initialize_isolated_device_profile(&mut new_acc);
                         new_acc
                     };
 

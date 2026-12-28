@@ -59,6 +59,7 @@ import { useAccountStore } from '../../stores/useAccountStore';
 import { usePedalModeStore } from '../../stores/usePedalModeStore';
 import { GroupQuotaCard } from './GroupQuotaCard';
 import { getGroupQuotaSummaries, formatFlagshipBadgeLabel } from '../../utils/quotaDisplay';
+import { useNowTick } from '../../hooks/useNowTick';
 import { getValidationBlockedStatusLabel } from './accountValidationStatus';
 import { showToast } from '../common/ToastContainer';
 import { exportAccounts, releaseAccountQoSJail } from '../../services/accountService';
@@ -396,16 +397,17 @@ function AccountRowContent({
         }
     };
 
+    const nowMs = useNowTick();
     const tier = useMemo(() => getAccountTier(account), [account]);
     const groupSummaries = useMemo(() => {
-        const summaries = getGroupQuotaSummaries(account.quota?.quota_groups, account.quota?.models, tier);
+        const summaries = getGroupQuotaSummaries(account.quota?.quota_groups, account.quota?.models, tier, nowMs);
         return summaries.filter((s) => {
             if (s.key !== 'claude') return true;
             if (hideClaudeGptQuota) return false;
             // 无 Claude/GPT 配额数据时（如 FREE 账号显示 "-"）不占位显示
             return s.fiveHour != null || s.weekly != null;
         });
-    }, [account.quota?.quota_groups, account.quota?.models, tier, hideClaudeGptQuota]);
+    }, [account.quota?.quota_groups, account.quota?.models, tier, nowMs, hideClaudeGptQuota]);
 
     const modelCapabilities = useMemo(() => {
         const supported = Array.from(new Set(groupSummaries.flatMap(s => s.supportedModels || [])));
@@ -1054,6 +1056,7 @@ function AccountTable({
         claude_5h: t('accounts.table.sort_metric_claude_5h', 'Claude/GPT · 5H'),
         claude_weekly: t('accounts.table.sort_metric_claude_weekly', 'Claude/GPT · Weekly'),
         argon_weekly: t('accounts.table.sort_metric_argon_weekly', 'Gemini 4 · Weekly'),
+        weekly_reset_time: t('accounts.table.sort_metric_weekly_reset_time', 'Weekly Reset'),
         reset_time: t('accounts.table.sort_metric_reset_time', 'Earliest Reset'),
     };
 
@@ -1218,6 +1221,7 @@ function AccountTable({
                                         {(showArgonOption || effectiveSort.quotaMetric === 'argon_weekly') && (
                                             <option value="argon_weekly">{metricLabelMap.argon_weekly}</option>
                                         )}
+                                        <option value="weekly_reset_time">{metricLabelMap.weekly_reset_time}</option>
                                         <option value="reset_time">{metricLabelMap.reset_time}</option>
                                     </select>
                                     <button

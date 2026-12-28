@@ -426,7 +426,27 @@ pub async fn refresh_all_quotas_internal(
     proxy_state: &crate::commands::proxy::ProxyServiceState,
     app_handle: Option<tauri::AppHandle>,
 ) -> Result<RefreshStats, String> {
-    let stats = modules::account::refresh_all_quotas_logic().await?;
+    refresh_all_quotas_with_options(proxy_state, app_handle, true).await
+}
+
+/// 后台自动/启动/调度刷新全部配额（跳过已因 invalid_grant 等停用的账号）
+pub async fn refresh_all_quotas_background_internal(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+) -> Result<RefreshStats, String> {
+    refresh_all_quotas_with_options(proxy_state, app_handle, false).await
+}
+
+async fn refresh_all_quotas_with_options(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+    include_disabled: bool,
+) -> Result<RefreshStats, String> {
+    let stats = if include_disabled {
+        modules::account::refresh_all_quotas_logic().await?
+    } else {
+        modules::account::refresh_all_quotas_background_logic().await?
+    };
 
     // 记录刷新完成时间戳，供后台自动刷新调度器对齐周期 (Fixes #3958)
     modules::auto_refresh::record_refresh_timestamp(chrono::Utc::now().timestamp());
@@ -450,6 +470,10 @@ pub async fn refresh_all_quotas_internal(
     {
         modules::logger::log_error(&format!("[AutoSwitch] Post-refresh check failed: {}", e));
     }
+
+    // 后端蹬额度模式自动恢复检查（确保轻量模式关窗后仍能及时恢复优先级）
+    let _ =
+        crate::modules::pedal_mode::check_and_auto_recover(proxy_state, app_handle.as_ref()).await;
 
     Ok(stats)
 }
@@ -543,12 +567,49 @@ pub async fn refresh_active_quotas_internal(
         modules::logger::log_error(&format!("[AutoSwitch] Active-refresh check failed: {}", e));
     }
 
+    let _ =
+        crate::modules::pedal_mode::check_and_auto_recover(proxy_state, app_handle.as_ref()).await;
+
     Ok(RefreshStats {
         total,
         success,
         failed,
         details,
     })
+}
+
+/// 仅定向刷新指定账号集合的配额（用于倒计时归零后的单账号补刷，不重置全量/活跃定时锚点）
+pub async fn refresh_accounts_quotas_targeted_internal(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+    account_ids: &[String],
+) -> Result<RefreshStats, String> {
+    let stats = modules::account::refresh_accounts_quotas_by_ids(account_ids).await?;
+
+    for tm in proxy_state.active_token_managers().await {
+        let _ = tm.reload_all_accounts().await;
+    }
+
+    if let Some(handle) = app_handle.as_ref() {
+        use tauri::Emitter;
+        let _ = handle.emit("accounts://refreshed", ());
+        crate::modules::tray::update_tray_menus(handle);
+    }
+
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_all(proxy_state, app_handle.as_ref())
+            .await
+    {
+        modules::logger::log_error(&format!(
+            "[AutoSwitch] Targeted-refresh check failed: {}",
+            e
+        ));
+    }
+
+    let _ =
+        crate::modules::pedal_mode::check_and_auto_recover(proxy_state, app_handle.as_ref()).await;
+
+    Ok(stats)
 }
 
 /// 刷新所有账号配额 (Tauri Command)
@@ -686,6 +747,14 @@ pub async fn save_config(
             .map_err(|e| e.to_string())?
     {
         tracing::warn!("Failed to apply internal error log retention: {}", e);
+    }
+
+    // 在跨窗口广播主题事件前先在主线程同步原生窗口/应用主题偏好，
+    // 确保收到 app://theme-changed / config://updated 时 macOS NSApp.appearance
+    // 与各窗口 current_theme 已经反映最新偏好（Fixes #4427）
+    #[cfg(not(target_os = "android"))]
+    if let Err(err) = sync_native_theme_on_main_thread(&app, &config.theme).await {
+        tracing::warn!("Failed to sync native theme after saving config: {}", err);
     }
 
     // 通知所有窗口配置已更新，并跨窗口广播主题与语言变更
@@ -1095,9 +1164,9 @@ pub async fn sync_account_from_db(
     // 2. 获取 Manager 当前账号
     let curr_account = modules::account::get_current_account()?;
 
-    // 3. 对比：如果 Refresh Token 相同，说明账号没变，无需导入
+    // 3. 对比：如果 Refresh Token 匹配当前账号任一授权通道，说明账号没变，无需导入
     if let Some(acc) = curr_account {
-        if acc.token.refresh_token == db_refresh_token {
+        if acc.token.matches_refresh_token(&db_refresh_token) {
             // 账号未变，由于已经是周期性任务，我们可以选择性刷新一下配额，或者直接返回
             // 这里为了节省 API 流量，直接返回
             return Ok(None);
@@ -1486,20 +1555,69 @@ pub async fn show_mini_view(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 设置窗口主题（用于同步 Windows 标题栏按钮颜色）
+/// 将配置中的主题偏好映射为 Tauri 原生主题。
+///
+/// 契约：只有显式 `"dark"` / `"light"` 才可覆盖系统外观；`"system"` 及其他回退值必须映射为
+/// `None`，以确保 macOS 恢复 `[NSApplication sharedApplication].appearance = nil`、Windows
+/// 恢复 `preferred_theme = None`，允许系统深浅色变更持续同步到窗口与 WebView（Fixes #4427）。
+#[cfg(not(target_os = "android"))]
+fn parse_tauri_theme(theme: &str) -> Option<tauri::Theme> {
+    match theme.trim().to_ascii_lowercase().as_str() {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None, // system default
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn await_main_thread_theme_sync(
+    rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("Native theme update task dropped before completion".to_string()),
+        Err(_) => Err("Timed out waiting for native theme update on main thread".to_string()),
+    }
+}
+
+/// 在主线程同步应用原生应用与既有窗口的主题偏好，确保返回时 macOS `NSApp.appearance`
+/// 以及所有窗口的 `current_theme` / Windows `preferred_theme` 均已更新。
+#[cfg(not(target_os = "android"))]
+async fn sync_native_theme_on_main_thread(
+    app: &tauri::AppHandle,
+    theme: &str,
+) -> Result<(), String> {
+    let tauri_theme = parse_tauri_theme(theme);
+    let app_handle = app.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+
+    app.run_on_main_thread(move || {
+        app_handle.set_theme(tauri_theme);
+        let mut first_err: Option<String> = None;
+        for window in app_handle.webview_windows().values() {
+            if let Err(err) = window.set_theme(tauri_theme) {
+                if first_err.is_none() {
+                    first_err = Some(err.to_string());
+                }
+            }
+        }
+        let _ = tx.send(match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        });
+    })
+    .map_err(|e| e.to_string())?;
+
+    await_main_thread_theme_sync(rx, std::time::Duration::from_secs(2)).await
+}
+
+/// 设置窗口/应用主题偏好（"dark" | "light" | "system"）
 #[tauri::command]
 pub async fn set_window_theme(window: tauri::Window, theme: String) -> Result<(), String> {
     #[cfg(not(target_os = "android"))]
     {
-        use tauri::Theme;
-
-        let tauri_theme = match theme.as_str() {
-            "dark" => Some(Theme::Dark),
-            "light" => Some(Theme::Light),
-            _ => None, // system default
-        };
-
-        window.set_theme(tauri_theme).map_err(|e| e.to_string())
+        sync_native_theme_on_main_thread(window.app_handle(), &theme).await
     }
     #[cfg(target_os = "android")]
     {
@@ -1898,6 +2016,27 @@ pub async fn update_account_priority(
         );
     }
     Ok(())
+}
+
+/// 获取后端持久化的蹬额度模式状态
+#[tauri::command]
+pub fn get_pedal_mode_state() -> Result<Option<modules::pedal_mode::PedalModeBackendState>, String>
+{
+    modules::pedal_mode::load_pedal_mode_state()
+}
+
+/// 持久化蹬额度模式状态供后端后台自动恢复
+#[tauri::command]
+pub fn save_pedal_mode_state(
+    state: modules::pedal_mode::PedalModeBackendState,
+) -> Result<(), String> {
+    modules::pedal_mode::save_pedal_mode_state(state)
+}
+
+/// 清除后端持久化的蹬额度模式状态
+#[tauri::command]
+pub fn clear_pedal_mode_state() -> Result<(), String> {
+    modules::pedal_mode::clear_pedal_mode_state()
 }
 
 #[tauri::command]
@@ -2986,5 +3125,173 @@ mod account_update_lock_tests {
         assert!(lock_released, "account lock held during async reload");
         assert_eq!(saved.token.access_token, "new");
         assert_eq!(saved.model_access.unwrap().patterns, vec!["example-*"]);
+    }
+}
+
+#[cfg(test)]
+mod targeted_refresh_pedal_recovery_tests {
+    use super::refresh_accounts_quotas_targeted_internal;
+    use crate::commands::proxy::ProxyServiceState;
+    use crate::models::quota::{QuotaBucket, QuotaData, QuotaGroup};
+    use crate::models::{Account, AccountSummary, TokenData};
+    use std::time::Duration;
+
+    #[test]
+    fn targeted_refresh_entry_runs_backend_pedal_recovery() {
+        let _env = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ABV_DATA_DIR");
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let token = TokenData::new(
+            "at".into(),
+            "rt".into(),
+            3600,
+            Some("pedal-target@example.test".into()),
+            Some("pid".into()),
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new(
+            "acc-targeted-pedal".into(),
+            "pedal-target@example.test".into(),
+            token,
+        );
+        account.priority = 1;
+        let mut quota = QuotaData::new();
+        quota.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".into(),
+            description: None,
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-weekly".into(),
+                window: "weekly".into(),
+                remaining_fraction: 0.2,
+                reset_time: "2020-01-01T00:00:00Z".into(),
+                observed_at: None,
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        account.quota = Some(quota);
+        crate::modules::account::save_account(&account).unwrap();
+
+        let mut index = crate::modules::account::load_account_index().unwrap_or_default();
+        index.accounts.push(AccountSummary {
+            id: account.id.clone(),
+            email: account.email.clone(),
+            name: account.name.clone(),
+            created_at: account.created_at,
+            last_used: account.last_used,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: Default::default(),
+        });
+        crate::modules::account::save_account_index(&index).unwrap();
+
+        crate::modules::pedal_mode::save_pedal_mode_state(
+            crate::modules::pedal_mode::PedalModeBackendState {
+                active: true,
+                target_model: "gemini".into(),
+                target_account_ids: vec![account.id.clone()],
+                original_priorities: std::collections::HashMap::from([(account.id.clone(), 50)]),
+                original_model_priorities: std::collections::HashMap::from([(
+                    account.id.clone(),
+                    std::collections::HashMap::from([("gemini".into(), 30)]),
+                )]),
+                temporarily_disabled_ids: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let state = ProxyServiceState::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                refresh_accounts_quotas_targeted_internal(&state, None, &[]),
+            )
+            .await
+            .expect("targeted refresh entry deadlocked")
+        });
+
+        let stats = result.expect("targeted refresh with empty ids should succeed");
+        assert_eq!(stats.total, 0);
+        let restored = crate::modules::account::load_account(&account.id).unwrap();
+        assert_eq!(restored.priority, 50);
+        assert_eq!(restored.model_priorities.get("gemini"), Some(&30));
+        assert!(
+            crate::modules::pedal_mode::load_pedal_mode_state()
+                .unwrap()
+                .is_none(),
+            "pedal_mode.json must be cleared after targeted refresh recovery"
+        );
+
+        match previous {
+            Some(value) => std::env::set_var("ABV_DATA_DIR", value),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod window_theme_tests {
+    use super::{await_main_thread_theme_sync, parse_tauri_theme};
+    use std::time::Duration;
+    use tauri::Theme;
+
+    #[test]
+    fn parse_tauri_theme_preserves_system_as_none() {
+        assert_eq!(parse_tauri_theme("dark"), Some(Theme::Dark));
+        assert_eq!(parse_tauri_theme(" DARK "), Some(Theme::Dark));
+        assert_eq!(parse_tauri_theme("light"), Some(Theme::Light));
+        assert_eq!(parse_tauri_theme(" Light "), Some(Theme::Light));
+        assert_eq!(parse_tauri_theme("system"), None);
+        assert_eq!(parse_tauri_theme("SYSTEM"), None);
+        assert_eq!(parse_tauri_theme(""), None);
+        assert_eq!(parse_tauri_theme("unexpected"), None);
+    }
+
+    #[test]
+    fn await_main_thread_theme_sync_handles_success_error_drop_and_timeout() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(Ok(())).unwrap();
+            assert_eq!(
+                await_main_thread_theme_sync(rx, Duration::from_millis(200)).await,
+                Ok(())
+            );
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(Err("boom".to_string())).unwrap();
+            assert_eq!(
+                await_main_thread_theme_sync(rx, Duration::from_millis(200)).await,
+                Err("boom".to_string())
+            );
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            drop(tx);
+            let dropped_err = await_main_thread_theme_sync(rx, Duration::from_millis(200))
+                .await
+                .unwrap_err();
+            assert!(dropped_err.contains("dropped"));
+
+            let (_tx, rx) = tokio::sync::oneshot::channel();
+            let timeout_err = await_main_thread_theme_sync(rx, Duration::from_millis(20))
+                .await
+                .unwrap_err();
+            assert!(timeout_err.contains("Timed out"));
+        });
     }
 }

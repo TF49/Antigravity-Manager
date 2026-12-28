@@ -203,4 +203,214 @@ impl TokenData {
                 .map(|c| (key, c))
         })
     }
+
+    /// Return the account's authoritative Unified (`884354919052`) grant for
+    /// native `slottedTokenStorage` Slot 1 (`gemini:antigravity-unified` and
+    /// `~/.gemini/jetski-standalone-oauth-token-unified`).
+    ///
+    /// Non-negotiable invariant (Ref #4431):
+    /// NEVER fall back to a legacy `1071006060591` grant here. Writing a `107`
+    /// refresh token into Slot 1 causes Antigravity 2.40+ / `agy` to refresh it
+    /// with the `884` client ID and fail with `unauthorized_client`.
+    pub(crate) fn select_unified_channel(&self) -> Option<(&str, ChannelToken)> {
+        if crate::modules::credential_contract::is_unified_oauth_key(self.key())
+            && !self.refresh_token.trim().is_empty()
+        {
+            return Some((self.key(), self.snapshot()));
+        }
+        self.unified_channel().map(|(key, ch)| (key, ch.clone()))
+    }
+
+    /// Normalize a consumer-track account (`project_id == "aicode-consumers"`) that was
+    /// misclassified as `antigravity_gcp` / `is_gcp_tos = true` during unbound `884` discovery.
+    ///
+    /// Preserves explicit GCP projects, custom OAuth clients, and independent channel grants.
+    /// Returns `true` if any field was updated.
+    pub fn normalize_consumer_unified_client(&mut self) -> bool {
+        let is_consumer = self
+            .project_id
+            .as_deref()
+            .is_some_and(|p| p.trim() == "aicode-consumers");
+        if !is_consumer {
+            return false;
+        }
+        let mut changed = false;
+        if self.oauth_client_key.as_deref() == Some("antigravity_gcp") {
+            self.oauth_client_key = Some("antigravity_unified".to_string());
+            changed = true;
+        }
+        if self.is_gcp_tos && self.oauth_client_key.as_deref() == Some("antigravity_unified") {
+            self.is_gcp_tos = false;
+            changed = true;
+        }
+        if let Some(ref mut channels) = self.channel_tokens {
+            let move_gcp_slot = channels
+                .get("antigravity_gcp")
+                .is_some_and(|c| c.refresh_token == self.refresh_token);
+            if move_gcp_slot {
+                if let Some(mut slot) = channels.remove("antigravity_gcp") {
+                    slot.is_gcp_tos = false;
+                    channels
+                        .entry("antigravity_unified".to_string())
+                        .or_insert(slot);
+                    changed = true;
+                }
+            }
+            if let Some(unified_slot) = channels.get_mut("antigravity_unified") {
+                if unified_slot.is_gcp_tos && unified_slot.refresh_token == self.refresh_token {
+                    unified_slot.is_gcp_tos = false;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_consumer_unified_client_heals_misclassified_884_and_preserves_other_grants() {
+        let mut consumer = TokenData::new(
+            "at".into(),
+            "rt-unified".into(),
+            3600,
+            Some("unified@example.invalid".into()),
+            Some("aicode-consumers".into()),
+            None,
+            true,
+            None,
+        )
+        .with_oauth_client_key(Some("antigravity_gcp".into()));
+        let legacy = TokenData::new(
+            "at-legacy".into(),
+            "rt-legacy".into(),
+            3600,
+            Some("unified@example.invalid".into()),
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some("antigravity_enterprise".into()));
+        consumer.merge_authorization(&legacy);
+
+        assert!(consumer.normalize_consumer_unified_client());
+        assert_eq!(
+            consumer.oauth_client_key.as_deref(),
+            Some("antigravity_unified")
+        );
+        assert!(!consumer.is_gcp_tos);
+        let channels = consumer.channel_tokens.as_ref().unwrap();
+        assert!(!channels.contains_key("antigravity_gcp"));
+        assert!(!channels["antigravity_unified"].is_gcp_tos);
+        assert_eq!(
+            channels["antigravity_enterprise"].refresh_token,
+            "rt-legacy"
+        );
+        // Second pass is idempotent.
+        assert!(!consumer.normalize_consumer_unified_client());
+
+        // Explicit GCP enterprise projects stay untouched.
+        let mut corp = TokenData::new(
+            "at".into(),
+            "rt-gcp".into(),
+            3600,
+            Some("corp@example.invalid".into()),
+            Some("my-corp-gcp-project".into()),
+            None,
+            true,
+            None,
+        )
+        .with_oauth_client_key(Some("antigravity_gcp".into()));
+        assert!(!corp.normalize_consumer_unified_client());
+        assert_eq!(corp.oauth_client_key.as_deref(), Some("antigravity_gcp"));
+        assert!(corp.is_gcp_tos);
+
+        // Custom OAuth clients stay untouched even on aicode-consumers.
+        let mut custom = TokenData::new(
+            "at".into(),
+            "rt-custom".into(),
+            3600,
+            Some("custom@example.invalid".into()),
+            Some("aicode-consumers".into()),
+            None,
+            true,
+            None,
+        )
+        .with_oauth_client_key(Some("custom_corp_oauth".into()));
+        assert!(!custom.normalize_consumer_unified_client());
+        assert_eq!(
+            custom.oauth_client_key.as_deref(),
+            Some("custom_corp_oauth")
+        );
+        assert!(custom.is_gcp_tos);
+    }
+
+    #[test]
+    fn select_unified_channel_never_returns_legacy_107_grant() {
+        let legacy_only = TokenData::new(
+            "at-107".into(),
+            "rt-107".into(),
+            3600,
+            Some("legacy@example.invalid".into()),
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some("antigravity_enterprise".into()));
+        assert!(legacy_only.select_unified_channel().is_none());
+
+        let implicit_legacy = TokenData::new(
+            "at-default".into(),
+            "rt-default".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        assert!(implicit_legacy.select_unified_channel().is_none());
+
+        let primary_unified = TokenData::new(
+            "at-884".into(),
+            "rt-884".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            Some("id-884".into()),
+        )
+        .with_oauth_client_key(Some("antigravity_unified".into()));
+        let (k, ch) = primary_unified.select_unified_channel().unwrap();
+        assert_eq!(k, "antigravity_unified");
+        assert_eq!(ch.refresh_token, "rt-884");
+        assert_eq!(ch.id_token.as_deref(), Some("id-884"));
+
+        let primary_gcp = TokenData::new(
+            "at-gcp".into(),
+            "rt-gcp".into(),
+            3600,
+            None,
+            Some("corp-project".into()),
+            None,
+            true,
+            None,
+        )
+        .with_oauth_client_key(Some("antigravity_gcp".into()));
+        let (k, ch) = primary_gcp.select_unified_channel().unwrap();
+        assert_eq!(k, "antigravity_gcp");
+        assert!(ch.is_gcp_tos);
+
+        let mut dual = legacy_only.clone();
+        dual.merge_authorization(&primary_unified);
+        let (k, ch) = dual.select_unified_channel().unwrap();
+        assert_eq!(k, "antigravity_unified");
+        assert_eq!(ch.refresh_token, "rt-884");
+    }
 }

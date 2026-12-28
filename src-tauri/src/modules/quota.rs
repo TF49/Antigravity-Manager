@@ -1,6 +1,7 @@
 use crate::models::AccountBanInfo;
 use crate::models::QuotaData;
 use crate::modules::config;
+use crate::proxy::upstream::business_ai_code;
 use once_cell::sync::Lazy;
 use rquest;
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,6 @@ const QUOTA_SUMMARY_ENDPOINTS: [&str; 2] = [
 const NEAR_READY_THRESHOLD: i32 = 95;
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY_SECS: u64 = 30;
-const DEFAULT_PROJECT_ID: &str = "bamboo-precept-lgxtn";
 
 fn active_persisted_model_limit<'a>(
     limits: &'a std::collections::HashMap<String, crate::models::account::LiveLimitStatus>,
@@ -236,29 +236,94 @@ pub async fn probe_account_ban(
     access_token: &str,
     project_id: Option<&str>,
     account_id: Option<&str>,
-    _account_email: Option<&str>,
+    account_email: Option<&str>,
 ) -> BanProbeOutcome {
-    // 使用官方 wrap_request 生成 100% 完整的 Antigravity 正式出站报文（含 sessionId,
-    // systemInstruction, generationConfig.thinkingConfig, 官方 requestId 与 userAgent），
-    // 彻底解决报文结构不完整被 Google WAF 判定为异常流量导致 429 RESOURCE_EXHAUSTED 的缺陷。
-    let session_id = format!(
-        "ban_probe_{}_{}",
-        chrono::Utc::now().timestamp_millis(),
-        &uuid::Uuid::new_v4().to_string()[..8]
-    );
+    // 使用随机 UUID 会话标识，避免暴露 `ban_probe_` 等自动化探针特征。
+    let session_id = uuid::Uuid::new_v4().to_string();
 
-    let Some(payload) = build_ban_probe_payload(project_id, account_id, &session_id) else {
+    let Some(payload) =
+        build_ban_probe_payload_with_email(project_id, account_id, account_email, &session_id)
+    else {
         tracing::debug!("No active catalog model available for ban probe");
         return BanProbeOutcome::Unknown;
     };
     // 对齐常规代理请求的 Chrome TLS/JA3 指纹，降低后台探针与正常流量之间的特征差异（#4201）
     let client = create_chrome_client(account_id).await;
 
+    if let Some(license) =
+        business_ai_code::resolve_license(&client, account_id, access_token).await
+    {
+        return probe_enterprise_ban(
+            &client,
+            business_ai_code::API_BASE_URL,
+            access_token,
+            account_id,
+            &license,
+            payload,
+        )
+        .await;
+    }
+    probe_ban_endpoints(
+        &client,
+        &BAN_PROBE_ENDPOINTS,
+        access_token,
+        account_id,
+        // [Issue #4357] 消费级账号（aicode-consumers）探针请求同样必须携带轨道头，
+        // 否则 Unified(884) 双通道账号会被误判为 403 封禁；企业/GCP 账号保持原样。
+        crate::modules::credential_contract::is_consumer_project(project_id),
+        &payload,
+    )
+    .await
+}
+
+/// 持证账号在 `BAN_PROBE_ENDPOINTS` 上恒为 403，探针必须走推理实际使用的企业端点，
+/// 否则账号一旦被 403 锁定就永远等不到 `Healthy` 来解锁。
+/// 默认探针模型不在许可证目录内时改用目录中的模型，避免模型级拒绝被当成无法判断。
+async fn probe_enterprise_ban(
+    client: &rquest::Client,
+    api_base_url: &str,
+    access_token: &str,
+    account_id: Option<&str>,
+    license: &business_ai_code::EnterpriseLicense,
+    mut payload: serde_json::Value,
+) -> BanProbeOutcome {
+    match business_ai_code::fetch_models(client, api_base_url, access_token, license).await {
+        Ok(models) => {
+            let is_available = models.iter().any(|model| payload["model"] == model.name);
+            let substitute = models.iter().find(|model| model.recommended == Some(true));
+            if let (false, Some(model)) = (is_available, substitute) {
+                payload["model"] = json!(model.name);
+            }
+        }
+        Err(error) => {
+            tracing::debug!(%error, "Enterprise catalog unavailable, using the default probe model")
+        }
+    }
+    let url = format!("{}:generateContent", license.endpoint_at(api_base_url));
+    probe_ban_endpoints(
+        client,
+        &[&url],
+        access_token,
+        account_id,
+        false,
+        &license.build_request(&payload),
+    )
+    .await
+}
+
+async fn probe_ban_endpoints(
+    client: &rquest::Client,
+    endpoints: &[&str],
+    access_token: &str,
+    account_id: Option<&str>,
+    consumer_track: bool,
+    payload: &serde_json::Value,
+) -> BanProbeOutcome {
     let mut last_outcome = BanProbeOutcome::Unknown;
 
-    for ep_url in BAN_PROBE_ENDPOINTS {
+    for ep_url in endpoints {
         let request = client
-            .post(ep_url)
+            .post(*ep_url)
             .timeout(std::time::Duration::from_secs(15))
             .bearer_auth(access_token)
             .header(
@@ -268,12 +333,8 @@ pub async fn probe_account_ban(
             // 显式声明 Connection: close，禁止复用 Google 403 封号后被切断的 TCP 连接，
             // 彻底根除短时连续探测时的 UNEXPECTED_EOF / 假 Unknown 异常
             .header(rquest::header::CONNECTION, "close")
-            .json(&payload);
-        // [Issue #4357] 消费级账号（aicode-consumers）探针请求同样必须携带轨道头，
-        // 否则 Unified(884) 双通道账号会被误判为 403 封禁；企业/GCP 账号保持原样。
-        let response = with_consumer_track(request, project_id == Some("aicode-consumers"))
-            .send()
-            .await;
+            .json(payload);
+        let response = with_consumer_track(request, consumer_track).send().await;
 
         match response {
             Ok(response) => {
@@ -313,12 +374,30 @@ pub async fn probe_account_ban(
     last_outcome
 }
 
+const BAN_PROBE_PROMPTS: &[&str] = &[
+    "Reply with OK if ready.",
+    "Confirm readiness in one short word.",
+    "Give a one-word greeting.",
+    "What is 2 + 2? Answer with just the number.",
+];
+
+#[cfg(test)]
 fn build_ban_probe_payload(
     project_id: Option<&str>,
     account_id: Option<&str>,
     session_id: &str,
 ) -> Option<serde_json::Value> {
+    build_ban_probe_payload_with_email(project_id, account_id, None, session_id)
+}
+
+fn build_ban_probe_payload_with_email(
+    project_id: Option<&str>,
+    account_id: Option<&str>,
+    account_email: Option<&str>,
+    session_id: &str,
+) -> Option<serde_json::Value> {
     use crate::models::OfficialModelCatalog;
+    use rand::seq::SliceRandom;
 
     // 目录可能返回标记为 Leaving Soon 的候选，其中包括原来的 3.8 Flash Medium。
     let probe_model = OfficialModelCatalog::background_model_candidates()
@@ -333,9 +412,14 @@ fn build_ban_probe_payload(
                             .is_some_and(|tag| tag.eq_ignore_ascii_case("Leaving Soon"))
                 })
         })?;
+    let mut rng = rand::thread_rng();
+    let prompt = BAN_PROBE_PROMPTS
+        .choose(&mut rng)
+        .copied()
+        .unwrap_or(BAN_PROBE_PROMPTS[0]);
     let base_request = json!({
         "model": &probe_model,
-        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
         "systemInstruction": {
             "role": "user",
             "parts": [{ "text": "You are Antigravity, a helpful assistant." }]
@@ -346,18 +430,24 @@ fn build_ban_probe_payload(
                 "includeThoughts": true,
                 "thinkingLevel": "LOW"
             }
-        },
-        "session_id": session_id
+        }
     });
 
-    Some(crate::proxy::mappers::gemini::wrapper::wrap_request(
+    let mut wrapped = crate::proxy::mappers::gemini::wrapper::wrap_request(
         &base_request,
         project_id.unwrap_or(""),
         &probe_model,
         account_id,
         Some(session_id),
         None,
-    ))
+    );
+    let (official_user_agent, _) =
+        crate::proxy::mappers::common_utils::resolve_official_fingerprint_for_account(
+            None,
+            account_email,
+        );
+    wrapped["userAgent"] = json!(official_user_agent);
+    Some(wrapped)
 }
 
 /// Get shared HTTP Client (15s timeout) with Chrome TLS/JA3 emulation for inference probes
@@ -365,7 +455,7 @@ async fn create_chrome_client(account_id: Option<&str>) -> rquest::Client {
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_client(account_id, 15).await
     } else {
-        crate::utils::http::get_client()
+        crate::utils::http::get_client_for_account(account_id)
     }
 }
 
@@ -374,7 +464,7 @@ async fn create_standard_client(account_id: Option<&str>) -> rquest::Client {
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_standard_client(account_id, 15).await
     } else {
-        crate::utils::http::get_standard_client()
+        crate::utils::http::get_standard_client_for_account(account_id)
     }
 }
 
@@ -384,7 +474,7 @@ async fn create_long_standard_client(account_id: Option<&str>) -> rquest::Client
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_standard_client(account_id, 60).await
     } else {
-        crate::utils::http::get_long_standard_client()
+        crate::utils::http::get_long_standard_client_for_account(account_id)
     }
 }
 
@@ -402,18 +492,17 @@ async fn fetch_project_id(
     account_id: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let client = create_standard_client(account_id).await;
+    let account = account_id.and_then(|id| crate::modules::load_account(id).ok());
     // Explicit GCP projects keep their original business context.
-    let consumer = account_id
-        .and_then(|id| crate::modules::load_account(id).ok())
-        .is_some_and(|a| {
-            a.token.project_id.as_deref() == Some("aicode-consumers")
-                || (!a.token.is_gcp_tos
-                    && (a.token.key() == crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY
-                        || a.quota
-                            .as_ref()
-                            .and_then(|q| q.raw_tier.as_deref())
-                            .is_some_and(|id| id.starts_with("ws-"))))
-        });
+    let consumer = account.as_ref().is_some_and(|a| {
+        crate::modules::credential_contract::is_consumer_project(a.token.project_id.as_deref())
+            || (!a.token.is_gcp_tos
+                && (a.token.key() == crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY
+                    || a.quota
+                        .as_ref()
+                        .and_then(|q| q.raw_tier.as_deref())
+                        .is_some_and(|id| id.starts_with("ws-"))))
+    });
     fetch_project_from_endpoints(
         &client,
         get_quota_endpoint_health(),
@@ -421,10 +510,13 @@ async fn fetch_project_id(
         access_token,
         email,
         consumer,
+        business_ai_code::API_BASE_URL,
+        account.as_ref().and_then(|a| a.token.project_id.as_deref()),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_project_from_endpoints(
     client: &rquest::Client,
     health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
@@ -432,6 +524,8 @@ async fn fetch_project_from_endpoints(
     access_token: &str,
     email: &str,
     consumer: bool,
+    enterprise_api_base_url: &str,
+    bound_project: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let meta = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
     let candidate_endpoints = health_tracker.get_ordered_endpoints(endpoints);
@@ -459,67 +553,164 @@ async fn fetch_project_from_endpoints(
                 let status = res.status();
                 if status.is_success() {
                     health_tracker.mark_success(ep_url);
-                    if let Ok(data) = res.json::<LoadProjectResponse>().await {
-                        let project_id = data.project_id.clone();
+                    if let Ok(mut raw_value) = res.json::<serde_json::Value>().await {
+                        // Unbound 884 Unified tokens are initially tagged `antigravity_gcp` +
+                        // `is_gcp_tos = true` and lack `project_id`, causing `loadCodeAssist`
+                        // without `X-Aicode-Account-Track: consumer` to return an empty project
+                        // and `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT`. Retry once on the consumer
+                        // track and adopt it only if the server returns a consumer/Workspace project.
+                        let mut retry_consumer_track = !consumer
+                            && crate::proxy::project_resolver::should_retry_load_project_with_consumer_track(
+                                &raw_value,
+                            );
+                        // Licensed Gemini Enterprise accounts receive the same empty response, and
+                        // the consumer track would answer them with a personal free tier. The
+                        // license is the only signal that tells the two apart.
+                        if retry_consumer_track {
+                            match business_ai_code::lookup_license(
+                                client,
+                                enterprise_api_base_url,
+                                access_token,
+                                bound_project,
+                            )
+                            .await
+                            {
+                                Ok(Some(license)) => {
+                                    let tier = "ENTERPRISE".to_string();
+                                    return (
+                                        Some(license.project_id),
+                                        Some(tier.clone()),
+                                        Some(tier),
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    // An unknown license state must not overwrite an explicit GCP project.
+                                    retry_consumer_track =
+                                        !crate::modules::credential_contract::is_custom_gcp_project(
+                                            bound_project,
+                                        );
+                                    crate::modules::logger::log_warn(&format!(
+                                        "⚠️  [{}] Gemini Enterprise license lookup failed: {}",
+                                        email, error
+                                    ));
+                                }
+                            }
+                        }
+                        if retry_consumer_track {
+                            let retry_req = client
+                                .post(*ep_url)
+                                .timeout(std::time::Duration::from_secs(15))
+                                .header(
+                                    rquest::header::AUTHORIZATION,
+                                    format!("Bearer {}", access_token),
+                                )
+                                .header(rquest::header::CONTENT_TYPE, "application/json")
+                                .header(
+                                    rquest::header::USER_AGENT,
+                                    crate::constants::current_egress_user_agent().as_str(),
+                                );
+                            match with_consumer_track(retry_req, true)
+                                .json(&meta)
+                                .send()
+                                .await
+                            {
+                                Ok(retry_res) if retry_res.status().is_success() => {
+                                    if let Ok(retry_val) =
+                                        retry_res.json::<serde_json::Value>().await
+                                    {
+                                        if crate::proxy::project_resolver::is_consumer_load_project_response(
+                                            &retry_val,
+                                        ) {
+                                            crate::modules::logger::log_info(&format!(
+                                                "🔄 [{}] loadCodeAssist switched to consumer track at {}",
+                                                email, ep_url
+                                            ));
+                                            raw_value = retry_val;
+                                        }
+                                    }
+                                }
+                                Ok(retry_res) => {
+                                    tracing::debug!(
+                                        account = %email,
+                                        endpoint = ep_url,
+                                        status = %retry_res.status(),
+                                        "loadCodeAssist consumer-track retry returned non-2xx; keeping original response"
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        account = %email,
+                                        endpoint = ep_url,
+                                        error = %e,
+                                        "loadCodeAssist consumer-track retry failed; keeping original response"
+                                    );
+                                }
+                            }
+                        }
 
-                        // paidTier 优先；Workspace 缺少付费等级时不能被 currentTier 降为个人免费档。
-                        let raw_tier = data
-                            .paid_tier
-                            .as_ref()
-                            .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
-                            .filter(|tier| !tier.trim().is_empty())
-                            .or_else(|| {
-                                (data.is_workspace_user == Some(true))
-                                    .then(|| "ENTERPRISE".to_string())
-                            })
-                            .or_else(|| {
-                                data.current_tier
-                                    .as_ref()
-                                    .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
-                            })
-                            .or_else(|| {
-                                data.allowed_tiers.as_ref().and_then(|allowed| {
-                                    allowed
-                                        .iter()
-                                        .find(|t| {
-                                            t.id.as_deref() == Some("free-tier")
-                                                || t.is_default == Some(true)
-                                        })
+                        if let Ok(data) = serde_json::from_value::<LoadProjectResponse>(raw_value) {
+                            let project_id = data.project_id.clone();
+
+                            // paidTier 优先；Workspace 缺少付费等级时不能被 currentTier 降为个人免费档。
+                            let raw_tier = data
+                                .paid_tier
+                                .as_ref()
+                                .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
+                                .filter(|tier| !tier.trim().is_empty())
+                                .or_else(|| {
+                                    (data.is_workspace_user == Some(true))
+                                        .then(|| "ENTERPRISE".to_string())
+                                })
+                                .or_else(|| {
+                                    data.current_tier
+                                        .as_ref()
                                         .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
                                 })
-                            })
-                            .unwrap_or_else(|| "free-tier".to_string());
+                                .or_else(|| {
+                                    data.allowed_tiers.as_ref().and_then(|allowed| {
+                                        allowed
+                                            .iter()
+                                            .find(|t| {
+                                                t.id.as_deref() == Some("free-tier")
+                                                    || t.is_default == Some(true)
+                                            })
+                                            .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
+                                    })
+                                })
+                                .unwrap_or_else(|| "free-tier".to_string());
 
-                        let subscription_tier = {
-                            let normalized =
-                                crate::models::quota::normalize_subscription_tier(&raw_tier);
-                            if crate::models::quota::is_known_tier(&normalized)
-                                || crate::models::quota::workspace_subscription_tier(&raw_tier)
-                                    .is_some()
-                            {
-                                Some(normalized)
-                            } else {
-                                // standard-tier 或其他未知档位安全归入 FREE
-                                Some("FREE".to_string())
+                            let subscription_tier = {
+                                let normalized =
+                                    crate::models::quota::normalize_subscription_tier(&raw_tier);
+                                if crate::models::quota::is_known_tier(&normalized)
+                                    || crate::models::quota::workspace_subscription_tier(&raw_tier)
+                                        .is_some()
+                                {
+                                    Some(normalized)
+                                } else {
+                                    // standard-tier 或其他未知档位安全归入 FREE
+                                    Some("FREE".to_string())
+                                }
+                            };
+
+                            if let Some(ref tier) = subscription_tier {
+                                crate::modules::logger::log_info(&format!(
+                                    "📊 [{}] Subscription identified successfully: {} (raw: {})",
+                                    email, tier, raw_tier
+                                ));
                             }
-                        };
 
-                        if let Some(ref tier) = subscription_tier {
-                            crate::modules::logger::log_info(&format!(
-                                "📊 [{}] Subscription identified successfully: {} (raw: {})",
-                                email, tier, raw_tier
-                            ));
+                            if ep_idx > 0 {
+                                crate::modules::logger::log_info(&format!(
+                                    "loadCodeAssist fallback succeeded at endpoint #{} ({})",
+                                    ep_idx + 1,
+                                    ep_url
+                                ));
+                            }
+
+                            return (project_id, subscription_tier, Some(raw_tier));
                         }
-
-                        if ep_idx > 0 {
-                            crate::modules::logger::log_info(&format!(
-                                "loadCodeAssist fallback succeeded at endpoint #{} ({})",
-                                ep_idx + 1,
-                                ep_url
-                            ));
-                        }
-
-                        return (project_id, subscription_tier, Some(raw_tier));
                     }
                 } else {
                     if crate::proxy::upstream::client::should_try_next_endpoint_for_url(
@@ -601,7 +792,7 @@ pub async fn fetch_quota_with_cache(
     let raw_tier = fresh_raw_tier.or(existing_raw_tier);
 
     let client = create_standard_client(account_id).await;
-    fetch_quota_from_endpoints(
+    let (mut quota, project_id) = fetch_quota_from_endpoints(
         &client,
         get_quota_endpoint_health(),
         &QUOTA_API_ENDPOINTS,
@@ -613,19 +804,86 @@ pub async fn fetch_quota_with_cache(
         subscription_tier,
         raw_tier,
     )
-    .await
+    .await?;
+
+    if !quota.is_forbidden {
+        if let Some(license) =
+            business_ai_code::resolve_license(&client, account_id, access_token).await
+        {
+            let previous = existing_account
+                .and_then(|account| account.quota)
+                .map(|quota| quota.models)
+                .unwrap_or_default();
+            apply_enterprise_models(
+                &client,
+                business_ai_code::API_BASE_URL,
+                access_token,
+                email,
+                &license,
+                previous,
+                &mut quota,
+            )
+            .await;
+        }
+    }
+    Ok((quota, project_id))
+}
+
+/// 用许可证的模型目录替换 `cloudcode-pa` 返回的模型列表：持证账号的推理只走企业端点，
+/// 模型门禁必须以该端点的目录为准。两边都有的模型保留已解析的额度。
+/// 目录查询失败或为空时沿用上次快照，避免一次网络抖动让企业模型整体下线。
+async fn apply_enterprise_models(
+    client: &rquest::Client,
+    api_base_url: &str,
+    access_token: &str,
+    email: &str,
+    license: &business_ai_code::EnterpriseLicense,
+    previous: Vec<crate::models::quota::ModelQuota>,
+    quota: &mut QuotaData,
+) {
+    let result = business_ai_code::fetch_models(client, api_base_url, access_token, license).await;
+    match result {
+        Ok(models) if !models.is_empty() => {
+            quota.models = models
+                .into_iter()
+                .map(
+                    |model| match quota.models.iter().find(|known| known.name == model.name) {
+                        Some(known) => crate::models::quota::ModelQuota {
+                            percentage: known.percentage,
+                            reset_time: known.reset_time.clone(),
+                            ..model
+                        },
+                        None => model,
+                    },
+                )
+                .collect();
+        }
+        outcome => {
+            crate::modules::logger::log_warn(&format!(
+                "⚠️  [{}] Gemini Enterprise model catalog unavailable: {}",
+                email,
+                outcome.err().unwrap_or_else(|| "empty catalog".to_string())
+            ));
+            if !previous.is_empty() {
+                quota.models = previous;
+            }
+        }
+    }
 }
 
 fn with_consumer_track(request: rquest::RequestBuilder, enabled: bool) -> rquest::RequestBuilder {
     if enabled {
-        request.header("X-Aicode-Account-Track", "consumer")
+        request.header(
+            crate::modules::credential_contract::ACCOUNT_TRACK_HEADER,
+            crate::modules::credential_contract::ACCOUNT_TRACK_CONSUMER,
+        )
     } else {
         request
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_quota_from_endpoints(
+pub(crate) async fn fetch_quota_from_endpoints(
     client: &rquest::Client,
     health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
     quota_endpoints: &[&str],
@@ -639,10 +897,22 @@ async fn fetch_quota_from_endpoints(
 ) -> crate::error::AppResult<(QuotaData, Option<String>)> {
     use crate::error::AppError;
 
-    // The quota APIs can return a misleading full quota (and the summary endpoint can deny
-    // the request) when `project` is omitted for FREE accounts. Keep the fallback aligned
-    // with the inference gateway while retaining `None` as the account's stored project ID.
-    let payload = json!({ "project": project_id.as_deref().unwrap_or(DEFAULT_PROJECT_ID) });
+    // Consumer accounts need the consumer project fallback to avoid a misleading full quota
+    // when `project` is omitted; enterprise accounts must resolve their own project and must
+    // never borrow the consumer project.
+    let effective_project = project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            crate::modules::credential_contract::fallback_project_id_for_email(Some(email))
+                .map(str::to_owned)
+        });
+    let payload = match effective_project.as_deref() {
+        Some(pid) => json!({ "project": pid }),
+        None => json!({}),
+    };
 
     let mut last_error: Option<AppError> = None;
     let candidate_endpoints = health_tracker.get_ordered_endpoints(quota_endpoints);
@@ -658,10 +928,13 @@ async fn fetch_quota_from_endpoints(
                 rquest::header::USER_AGENT,
                 crate::constants::current_egress_user_agent().as_str(),
             );
-        match with_consumer_track(request, project_id.as_deref() == Some("aicode-consumers"))
-            .json(&payload)
-            .send()
-            .await
+        match with_consumer_track(
+            request,
+            crate::modules::credential_contract::is_consumer_project(effective_project.as_deref()),
+        )
+        .json(&payload)
+        .send()
+        .await
         {
             Ok(response) => {
                 // Convert HTTP error status to AppError
@@ -723,15 +996,18 @@ async fn fetch_quota_from_endpoints(
                             "Quota API {} returned {}, falling back to next endpoint",
                             ep_url, status
                         ));
-                        last_error = Some(AppError::Unknown(format!("HTTP {} - {}", status, text)));
+                        last_error = Some(AppError::Network(
+                            format!("HTTP {} - {}", status, text),
+                            Some(status.as_u16()),
+                        ));
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         continue; // 换下一个 endpoint
                     }
 
-                    return Err(AppError::Unknown(format!(
-                        "API Error: {} - {}",
-                        status, text
-                    )));
+                    return Err(AppError::Network(
+                        format!("API Error: {} - {}", status, text),
+                        Some(status.as_u16()),
+                    ));
                 }
 
                 health_tracker.mark_success(ep_url);
@@ -1433,7 +1709,8 @@ async fn fetch_quota_summary(
     let candidate_endpoints = health_tracker.get_ordered_endpoints(endpoints);
 
     let mut denied = false;
-    let mut consumer = payload["project"].as_str() == Some("aicode-consumers");
+    let mut consumer =
+        crate::modules::credential_contract::is_consumer_project(payload["project"].as_str());
     let mut endpoints = candidate_endpoints.iter().enumerate();
     let mut retry = None;
     while let Some((ep_idx, ep_url)) = retry.take().or_else(|| endpoints.next()) {
@@ -1591,14 +1868,41 @@ pub async fn get_valid_token_for_warmup(
     } else {
         let (project_id, _, _) =
             fetch_project_id(&token.access_token, &account.email, Some(&account.id)).await;
-        project_id.unwrap_or_else(|| "bamboo-precept-lgxtn".to_string())
+        match project_id.or_else(|| {
+            crate::modules::credential_contract::fallback_project_id_for_email(Some(&account.email))
+                .map(str::to_owned)
+        }) {
+            Some(pid) => pid,
+            None => {
+                return Err(format!(
+                    "账号 {} 缺少可用的 project_id，无法执行预热",
+                    account.email
+                ))
+            }
+        }
     };
 
     Ok((token.access_token, final_pid))
 }
 
-/// Send warmup request via proxy internal API
-pub async fn warmup_model_directly(
+/// 单次预热尝试结果，供调用方在 403/429 时立即熔断该账号剩余模型预热。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmupAttemptOutcome {
+    Succeeded,
+    TransientFailure,
+    CircuitBreak,
+}
+
+fn classify_warmup_failure_status(status: u16) -> WarmupAttemptOutcome {
+    if status == 403 || status == 429 {
+        WarmupAttemptOutcome::CircuitBreak
+    } else {
+        WarmupAttemptOutcome::TransientFailure
+    }
+}
+
+/// Send warmup request via proxy internal API and return structured outcome.
+pub async fn warmup_model_directly_with_outcome(
     access_token: &str,
     model_name: &str,
     project_id: &str,
@@ -1606,7 +1910,7 @@ pub async fn warmup_model_directly(
     percentage: i32,
     account_id: Option<&str>,
     probe_intent: bool,
-) -> bool {
+) -> WarmupAttemptOutcome {
     // Get currently configured proxy port
     let port = config::load_app_config()
         .map(|c| c.proxy.port)
@@ -1641,6 +1945,7 @@ pub async fn warmup_model_directly(
     match resp {
         Ok(response) => {
             let status = response.status();
+            let status_code = status.as_u16();
             let text = response.text().await.unwrap_or_default();
             if status.is_success() {
                 if let Ok(parsed) =
@@ -1652,20 +1957,23 @@ pub async fn warmup_model_directly(
                             "[Warmup] ✗ {} for {} (was {}%): {} (WarmupResponse.success=false)",
                             model_name, email, percentage, detail
                         ));
-                        return false;
+                        return parsed
+                            .status
+                            .map(classify_warmup_failure_status)
+                            .unwrap_or(WarmupAttemptOutcome::TransientFailure);
                     }
                 }
                 crate::modules::logger::log_info(&format!(
                     "[Warmup] ✓ Triggered {} for {} (was {}%)",
                     model_name, email, percentage
                 ));
-                true
+                WarmupAttemptOutcome::Succeeded
             } else {
                 crate::modules::logger::log_error(&format!(
                     "[Warmup] ✗ {} for {} (was {}%): HTTP {} - {} (非服务端故障)",
                     model_name, email, percentage, status, text
                 ));
-                false
+                classify_warmup_failure_status(status_code)
             }
         }
         Err(e) => {
@@ -1673,9 +1981,32 @@ pub async fn warmup_model_directly(
                 "[Warmup] ✗ {} for {} (was {}%): {} (网络请求异常，非服务端故障)",
                 model_name, email, percentage, e
             ));
-            false
+            WarmupAttemptOutcome::TransientFailure
         }
     }
+}
+
+/// Send warmup request via proxy internal API
+pub async fn warmup_model_directly(
+    access_token: &str,
+    model_name: &str,
+    project_id: &str,
+    email: &str,
+    percentage: i32,
+    account_id: Option<&str>,
+    probe_intent: bool,
+) -> bool {
+    warmup_model_directly_with_outcome(
+        access_token,
+        model_name,
+        project_id,
+        email,
+        percentage,
+        account_id,
+        probe_intent,
+    )
+    .await
+        == WarmupAttemptOutcome::Succeeded
 }
 
 pub(crate) fn is_account_eligible_for_warmup(
@@ -1708,9 +2039,55 @@ fn warmup_candidate_rank(name_lower: &str) -> u8 {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn select_models_for_manual_warmup(
     fresh_quota: &QuotaData,
 ) -> Vec<(String, String, i32)> {
+    select_models_for_manual_warmup_with_policy(fresh_quota, false, &[])
+}
+
+#[cfg(test)]
+pub(crate) fn select_models_for_manual_warmup_with_policy(
+    fresh_quota: &QuotaData,
+    hide_unlisted_official_models: bool,
+    blocked_models: &[String],
+) -> Vec<(String, String, i32)> {
+    select_models_for_manual_warmup_detailed(
+        fresh_quota,
+        hide_unlisted_official_models,
+        blocked_models,
+        "",
+        0,
+    )
+    .into_iter()
+    .map(|(series_key, name, pct, _)| (series_key, name, pct))
+    .collect()
+}
+
+pub(crate) fn is_warmup_model_policy_allowed(
+    name: &str,
+    hide_unlisted_official_models: bool,
+    blocked_models: &[String],
+) -> bool {
+    let lower = name.trim().to_lowercase();
+    !lower.is_empty()
+        && !lower.contains("-disabled")
+        && !lower.ends_with("_disabled")
+        && lower != "gemini-flash-worker-agy"
+        && !crate::proxy::common::model_mapping::is_model_blocked_by_config(
+            name,
+            hide_unlisted_official_models,
+            blocked_models,
+        )
+}
+
+fn select_models_for_manual_warmup_detailed(
+    fresh_quota: &QuotaData,
+    hide_unlisted_official_models: bool,
+    blocked_models: &[String],
+    email: &str,
+    now_ts: i64,
+) -> Vec<(String, String, i32, Vec<String>)> {
     let is_ultra = fresh_quota
         .subscription_tier
         .as_deref()
@@ -1733,13 +2110,16 @@ pub(crate) fn select_models_for_manual_warmup(
         .quota_groups
         .as_deref()
         .filter(|g| !g.is_empty());
-    let mut selected: Vec<(String, String, i32, u8)> = Vec::new();
+    let mut selected: Vec<(String, String, i32, u8, Vec<String>)> = Vec::new();
 
     for m in &fresh_quota.models {
         if m.percentage < 100 {
             continue;
         }
-        let lower = m.name.to_lowercase();
+        let lower = m.name.trim().to_lowercase();
+        if !is_warmup_model_policy_allowed(&m.name, hide_unlisted_official_models, blocked_models) {
+            continue;
+        }
         let fallback_series_key = || -> Option<String> {
             if lower.starts_with("claude") || lower.starts_with("gpt") {
                 Some("series:claude-3p".to_string())
@@ -1758,6 +2138,7 @@ pub(crate) fn select_models_for_manual_warmup(
             }
         };
 
+        let weekly_history_keys;
         let series_key = if let Some(group_list) = groups {
             match match_quota_group_for_model_with_codenames(
                 group_list,
@@ -1767,6 +2148,13 @@ pub(crate) fn select_models_for_manual_warmup(
             ) {
                 QuotaGroupMatch::SkipUnauthorized => continue,
                 QuotaGroupMatch::Matched(group) => {
+                    weekly_history_keys =
+                        crate::modules::scheduler::weekly_warmup_history_keys_for_group(
+                            email,
+                            fresh_quota,
+                            group,
+                            now_ts,
+                        );
                     if let Some(code) = group.dedicated_g4_codename(&known_codenames) {
                         format!("group:g4-{}", code)
                     } else if group.is_third_party() {
@@ -1777,12 +2165,27 @@ pub(crate) fn select_models_for_manual_warmup(
                         "group:gemini".to_string()
                     }
                 }
-                QuotaGroupMatch::NoGroupKeep => match fallback_series_key() {
-                    Some(k) => k,
-                    None => continue,
-                },
+                QuotaGroupMatch::NoGroupKeep => {
+                    weekly_history_keys =
+                        crate::modules::scheduler::weekly_warmup_history_keys_for_model(
+                            email,
+                            fresh_quota,
+                            &m.name,
+                            now_ts,
+                        );
+                    match fallback_series_key() {
+                        Some(k) => k,
+                        None => continue,
+                    }
+                }
             }
         } else {
+            weekly_history_keys = crate::modules::scheduler::weekly_warmup_history_keys_for_model(
+                email,
+                fresh_quota,
+                &m.name,
+                now_ts,
+            );
             match fallback_series_key() {
                 Some(k) => k,
                 None => continue,
@@ -1795,15 +2198,24 @@ pub(crate) fn select_models_for_manual_warmup(
                 existing.1 = m.name.clone();
                 existing.2 = m.percentage;
                 existing.3 = rank;
+                existing.4 = weekly_history_keys;
             }
         } else {
-            selected.push((series_key, m.name.clone(), m.percentage, rank));
+            selected.push((
+                series_key,
+                m.name.clone(),
+                m.percentage,
+                rank,
+                weekly_history_keys,
+            ));
         }
     }
 
     selected
         .into_iter()
-        .map(|(series_key, name, pct, _)| (series_key, name, pct))
+        .map(|(series_key, name, pct, _, weekly_history_keys)| {
+            (series_key, name, pct, weekly_history_keys)
+        })
         .collect()
 }
 
@@ -1828,6 +2240,15 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             "[Warmup] Screening models for {} accounts...",
             target_accounts.len()
         ));
+
+        let (hide_unlisted_official_models, blocked_models) = config::load_app_config()
+            .map(|c| {
+                (
+                    c.proxy.hide_unlisted_official_models,
+                    c.proxy.blocked_models,
+                )
+            })
+            .unwrap_or((false, Vec::new()));
 
         let mut warmup_items = Vec::new();
         let mut has_near_ready_models = false;
@@ -1888,16 +2309,27 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                         continue;
                     }
 
-                    if fresh_quota
-                        .models
-                        .iter()
-                        .any(|m| m.percentage >= NEAR_READY_THRESHOLD && m.percentage < 100)
-                    {
+                    if fresh_quota.models.iter().any(|m| {
+                        m.percentage >= NEAR_READY_THRESHOLD
+                            && m.percentage < 100
+                            && is_warmup_model_policy_allowed(
+                                &m.name,
+                                hide_unlisted_official_models,
+                                &blocked_models,
+                            )
+                    }) {
                         has_near_ready_models = true;
                     }
 
-                    for (series_key, model_to_ping, pct) in
-                        select_models_for_manual_warmup(&fresh_quota)
+                    let screen_now_ts = chrono::Utc::now().timestamp();
+                    for (series_key, model_to_ping, pct, weekly_history_keys) in
+                        select_models_for_manual_warmup_detailed(
+                            &fresh_quota,
+                            hide_unlisted_official_models,
+                            &blocked_models,
+                            &email,
+                            screen_now_ts,
+                        )
                     {
                         warmup_items.push((
                             id.clone(),
@@ -1907,6 +2339,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                             token.clone(),
                             pid.clone(),
                             pct,
+                            weekly_history_keys,
                         ));
                     }
                 }
@@ -1917,7 +2350,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             let total_before = warmup_items.len();
 
             // Filter out series/models warmed up within 4 hours
-            warmup_items.retain(|(_, email, series_key, model, _, _, _)| {
+            warmup_items.retain(|(_, email, series_key, model, _, _, _, _)| {
                 let series_history_key = format!("{}:{}:100", email, series_key);
                 let model_history_key = format!("{}:{}:100", email, model);
                 !crate::modules::scheduler::check_cooldown(&series_history_key, 14400)
@@ -1953,9 +2386,17 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
 
             tokio::spawn(async move {
                 let mut success = 0;
-                let now_ts = chrono::Utc::now().timestamp();
 
-                type WarmupTaskItem = (String, String, String, String, String, String, i32);
+                type WarmupTaskItem = (
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    i32,
+                    Vec<String>,
+                );
                 let mut account_tasks: std::collections::HashMap<String, Vec<WarmupTaskItem>> =
                     std::collections::HashMap::new();
 
@@ -1969,10 +2410,12 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                         let mut local_success = 0;
                         let mut warmed_account_id: Option<String> = None;
                         let item_count = items.len();
-                        for (idx, (id, email, series_key, model, token, pid, pct)) in
-                            items.into_iter().enumerate()
+                        for (
+                            idx,
+                            (id, email, series_key, model, token, pid, pct, weekly_history_keys),
+                        ) in items.into_iter().enumerate()
                         {
-                            let ok = warmup_model_directly(
+                            match warmup_model_directly_with_outcome(
                                 &token,
                                 &model,
                                 &pid,
@@ -1981,20 +2424,34 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                                 Some(&id),
                                 false,
                             )
-                            .await;
-                            if ok {
-                                local_success += 1;
-                                if warmed_account_id.is_none() {
-                                    warmed_account_id = Some(id);
+                            .await
+                            {
+                                WarmupAttemptOutcome::Succeeded => {
+                                    local_success += 1;
+                                    if warmed_account_id.is_none() {
+                                        warmed_account_id = Some(id);
+                                    }
+                                    let ts = chrono::Utc::now().timestamp();
+                                    crate::modules::scheduler::record_warmup_history(
+                                        &format!("{}:{}:100", email, series_key),
+                                        ts,
+                                    );
+                                    crate::modules::scheduler::record_warmup_history(
+                                        &format!("{}:{}:100", email, model),
+                                        ts,
+                                    );
+                                    for key in &weekly_history_keys {
+                                        crate::modules::scheduler::record_warmup_history(key, ts);
+                                    }
                                 }
-                                crate::modules::scheduler::record_warmup_history(
-                                    &format!("{}:{}:100", email, series_key),
-                                    now_ts,
-                                );
-                                crate::modules::scheduler::record_warmup_history(
-                                    &format!("{}:{}:100", email, model),
-                                    now_ts,
-                                );
+                                WarmupAttemptOutcome::CircuitBreak => {
+                                    crate::modules::logger::log_warn(&format!(
+                                        "[Warmup] Circuit-breaking remaining model warmups for {} after 403/429 on {}",
+                                        email, model
+                                    ));
+                                    break;
+                                }
+                                WarmupAttemptOutcome::TransientFailure => {}
                             }
                             if idx + 1 < item_count {
                                 tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
@@ -2104,7 +2561,22 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
         }
     }
 
-    let models_to_warm = select_models_for_manual_warmup(&fresh_quota);
+    let (hide_unlisted_official_models, blocked_models) = config::load_app_config()
+        .map(|c| {
+            (
+                c.proxy.hide_unlisted_official_models,
+                c.proxy.blocked_models,
+            )
+        })
+        .unwrap_or((false, Vec::new()));
+    let screen_now_ts = chrono::Utc::now().timestamp();
+    let models_to_warm = select_models_for_manual_warmup_detailed(
+        &fresh_quota,
+        hide_unlisted_official_models,
+        &blocked_models,
+        &email,
+        screen_now_ts,
+    );
     if models_to_warm.is_empty() {
         return Ok("No warmup needed".to_string());
     }
@@ -2112,18 +2584,43 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
     let total = models_to_warm.len();
     let mut succeeded = 0;
 
-    for (idx, (series_key, name, pct)) in models_to_warm.into_iter().enumerate() {
-        if warmup_model_directly(&token, &name, &pid, &email, pct, Some(account_id), true).await {
-            succeeded += 1;
-            let now_ts = chrono::Utc::now().timestamp();
-            crate::modules::scheduler::record_warmup_history(
-                &format!("{}:{}:100", email, series_key),
-                now_ts,
-            );
-            crate::modules::scheduler::record_warmup_history(
-                &format!("{}:{}:100", email, name),
-                now_ts,
-            );
+    for (idx, (series_key, name, pct, weekly_history_keys)) in
+        models_to_warm.into_iter().enumerate()
+    {
+        match warmup_model_directly_with_outcome(
+            &token,
+            &name,
+            &pid,
+            &email,
+            pct,
+            Some(account_id),
+            true,
+        )
+        .await
+        {
+            WarmupAttemptOutcome::Succeeded => {
+                succeeded += 1;
+                let now_ts = chrono::Utc::now().timestamp();
+                crate::modules::scheduler::record_warmup_history(
+                    &format!("{}:{}:100", email, series_key),
+                    now_ts,
+                );
+                crate::modules::scheduler::record_warmup_history(
+                    &format!("{}:{}:100", email, name),
+                    now_ts,
+                );
+                for key in &weekly_history_keys {
+                    crate::modules::scheduler::record_warmup_history(key, now_ts);
+                }
+            }
+            WarmupAttemptOutcome::CircuitBreak => {
+                crate::modules::logger::log_warn(&format!(
+                    "[Warmup] Circuit-breaking remaining single-account warmups for {} after 403/429 on {}",
+                    email, name
+                ));
+                break;
+            }
+            WarmupAttemptOutcome::TransientFailure => {}
         }
         if idx + 1 < total {
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
@@ -2490,6 +2987,8 @@ mod tests {
                     "fixture",
                     "workspace@example.invalid",
                     true,
+                    "http://127.0.0.1:9/unreachable",
+                    None,
                 )
                 .await;
                 assert_eq!(tier.as_deref(), Some(expected), "{case}");
@@ -2670,12 +3169,12 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let mut account = crate::models::account::Account::new(
             account_id.to_string(),
-            "quota-test@example.invalid".to_string(),
+            "quota-test@gmail.com".to_string(),
             crate::models::token::TokenData::new(
                 "fixture-access-token".to_string(),
                 "fixture-refresh-token".to_string(),
                 3600,
-                Some("quota-test@example.invalid".to_string()),
+                Some("quota-test@gmail.com".to_string()),
                 None,
                 None,
                 false,
@@ -2725,7 +3224,10 @@ mod tests {
                 "/models/:quota",
                 post(
                     |Path(case): Path<String>, Json(payload): Json<serde_json::Value>| async move {
-                        assert_eq!(payload["project"], DEFAULT_PROJECT_ID);
+                        assert_eq!(
+                            payload["project"],
+                            crate::modules::credential_contract::CONSUMER_PROJECT_ID
+                        );
                         let model = match case.as_str() {
                             "unknown" => json!({}),
                             "epoch" => json!({"quotaInfo":{"resetTime":"1970-01-01T00:00:00Z"}}),
@@ -2770,7 +3272,7 @@ mod tests {
                     &[&models],
                     &summaries,
                     "fixture-token",
-                    "quota-test@example.invalid",
+                    "quota-test@gmail.com",
                     None,
                     None,
                     None,
@@ -2805,7 +3307,7 @@ mod tests {
                 &[&full_models],
                 &[&summary],
                 "fixture-token",
-                "quota-test@example.invalid",
+                "quota-test@gmail.com",
                 Some(account_id),
                 None,
                 None,
@@ -2832,7 +3334,7 @@ mod tests {
                     &endpoints,
                     &[&summary],
                     "fixture-token",
-                    "quota-test@example.invalid",
+                    "quota-test@gmail.com",
                     None,
                     None,
                     None,
@@ -2856,6 +3358,166 @@ mod tests {
                 "an HTML 403 with no fallback must fail the refresh, got {result:?}",
             );
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_quota_omits_project_and_consumer_track_for_enterprise_without_project() {
+        use axum::{extract::Json, http::HeaderMap, routing::post, Router};
+        use std::time::Duration;
+
+        let app = Router::new().route(
+            "/quota",
+            post(
+                |headers: HeaderMap, Json(payload): Json<serde_json::Value>| async move {
+                    assert!(
+                        payload.get("project").is_none(),
+                        "enterprise account without project must not send project: {payload}"
+                    );
+                    assert!(
+                        headers
+                            .get(crate::modules::credential_contract::ACCOUNT_TRACK_HEADER_LOWER)
+                            .is_none(),
+                        "enterprise account must not send consumer track header"
+                    );
+                    axum::Json(json!({
+                        "models": {
+                            "gemini-3.8-flash": { "quotaInfo": { "remainingFraction": 1.0 } }
+                        },
+                        "groups": []
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let health =
+            crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
+        let endpoint = format!("http://{address}/quota");
+
+        let (quota, stored_project) = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_quota_from_endpoints(
+                &client,
+                &health,
+                &[&endpoint],
+                &[&endpoint],
+                "fixture-token",
+                "dev@corp.example",
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("enterprise quota request timed out")
+        .unwrap();
+
+        assert_eq!(quota.models.len(), 1);
+        assert_eq!(quota.models[0].percentage, 100);
+        assert_eq!(stored_project, None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_quota_preserves_http_status_on_401_and_429() {
+        use axum::{http::StatusCode, routing::post, Router};
+        use std::time::Duration;
+
+        let app = Router::new()
+            .route(
+                "/models-401",
+                post(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"error":{"code":401,"message":"Invalid credentials","status":"UNAUTHENTICATED"}}"#,
+                    )
+                }),
+            )
+            .route(
+                "/models-429",
+                post(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        r#"{"error":{"code":429,"message":"Rate limited","status":"RESOURCE_EXHAUSTED"}}"#,
+                    )
+                }),
+            )
+            .route(
+                "/models-500",
+                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "upstream error") }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let health =
+            crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
+
+        let url_401 = format!("http://{address}/models-401");
+        let err_401 = fetch_quota_from_endpoints(
+            &client,
+            &health,
+            &[url_401.as_str()],
+            &[],
+            "stale-token",
+            "user@example.invalid",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("401 response must return error");
+        assert!(
+            matches!(err_401, crate::error::AppError::Network(ref msg, Some(401)) if msg.contains("UNAUTHENTICATED")),
+            "401 response must return AppError::Network(_, Some(401)) so callers trigger forced refresh, got: {err_401:?}"
+        );
+
+        let url_429 = format!("http://{address}/models-429");
+        let err_429 = fetch_quota_from_endpoints(
+            &client,
+            &health,
+            &[url_429.as_str()],
+            &[],
+            "token",
+            "user@example.invalid",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("429 response must return error");
+        assert!(
+            matches!(err_429, crate::error::AppError::Network(ref msg, Some(429)) if msg.contains("RESOURCE_EXHAUSTED")),
+            "429 response must return AppError::Network(_, Some(429)), got: {err_429:?}"
+        );
+
+        let url_500 = format!("http://{address}/models-500");
+        let err_500 = fetch_quota_from_endpoints(
+            &client,
+            &health,
+            &[url_500.as_str()],
+            &[],
+            "token",
+            "user@example.invalid",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("500 response must return error");
+        assert!(
+            matches!(err_500, crate::error::AppError::Network(_, Some(500))),
+            "500 response must preserve HTTP status code, got: {err_500:?}"
+        );
 
         server.abort();
     }
@@ -2961,6 +3623,61 @@ mod tests {
         assert!(payload["request"]["systemInstruction"].is_object());
         assert!(payload["request"]["generationConfig"]["thinkingConfig"].is_object());
         assert!(payload["request"]["sessionId"].is_string());
+        assert_ne!(payload["request"]["contents"][0]["parts"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn test_ban_probe_payload_email_fallback_keeps_canonical_enterprise_fingerprint() {
+        let enterprise = build_ban_probe_payload_with_email(
+            Some("corp-gcp-project"),
+            Some("acct-ent"),
+            Some("dev@corp.example"),
+            "fixture-session-1",
+        )
+        .expect("enterprise probe payload");
+        assert_eq!(enterprise["userAgent"], "jetski");
+        assert!(enterprise["request"]["sessionId"].is_string());
+
+        let consumer = build_ban_probe_payload_with_email(
+            Some("aicode-consumers"),
+            Some("acct-consumer"),
+            Some("alice@gmail.com"),
+            "fixture-session-2",
+        )
+        .expect("consumer probe payload");
+        assert_eq!(consumer["userAgent"], "antigravity");
+
+        let enterprise_on_consumer_project = build_ban_probe_payload_with_email(
+            Some("aicode-consumers"),
+            Some("acct-ent"),
+            Some("dev@corp.example"),
+            "fixture-session-3",
+        )
+        .expect("enterprise email fallback payload");
+        assert_eq!(
+            enterprise_on_consumer_project["userAgent"], "jetski",
+            "email fallback must match resolve_official_fingerprint's canonical rule"
+        );
+    }
+
+    #[test]
+    fn test_warmup_failure_status_circuit_breaks_on_403_and_429() {
+        assert_eq!(
+            classify_warmup_failure_status(403),
+            WarmupAttemptOutcome::CircuitBreak
+        );
+        assert_eq!(
+            classify_warmup_failure_status(429),
+            WarmupAttemptOutcome::CircuitBreak
+        );
+        assert_eq!(
+            classify_warmup_failure_status(502),
+            WarmupAttemptOutcome::TransientFailure
+        );
+        assert_eq!(
+            classify_warmup_failure_status(404),
+            WarmupAttemptOutcome::TransientFailure
+        );
     }
 
     #[test]
@@ -3324,5 +4041,526 @@ mod tests {
         );
         assert_eq!(selected[0].1, "gemini-2.5-flash");
         assert_eq!(selected[1].1, "claude-sonnet-4-5");
+    }
+
+    #[test]
+    fn test_select_models_for_manual_warmup_with_policy_filters_unlisted_and_blocked_models() {
+        let mut quota = QuotaData::new();
+        quota.subscription_tier = Some("PRO".into());
+        quota.quota_groups = Some(vec![
+            make_test_group("Gemini Models", "gemini-weekly"),
+            make_test_group("Claude and GPT models", "3p-weekly"),
+        ]);
+        quota.models = vec![
+            make_test_model_quota("gemini-3.5-flash-lite", 100),
+            make_test_model_quota("gemini-3.8-flash-low", 100),
+            make_test_model_quota("claude-sonnet-4-6", 100),
+            make_test_model_quota("claude-opus-4-6-thinking", 100),
+        ];
+
+        let selected = select_models_for_manual_warmup_with_policy(
+            &quota,
+            true,
+            &["claude-sonnet-4-6".to_string()],
+        );
+        assert_eq!(selected.len(), 2, "selected={:?}", selected);
+        assert_eq!(selected[0].1, "gemini-3.8-flash-low");
+        assert_eq!(selected[1].1, "claude-opus-4-6-thinking");
+    }
+
+    #[test]
+    fn test_manual_warmup_selection_carries_scheduler_weekly_history_keys() {
+        use crate::models::quota::{QuotaBucket, QuotaGroup};
+
+        let now_ts = chrono::DateTime::parse_from_rfc3339("2026-12-24T17:00:00Z")
+            .unwrap()
+            .timestamp();
+        let floating_reset = chrono::DateTime::from_timestamp(now_ts + 7 * 86400 + 2, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut quota = QuotaData::new();
+        quota.last_updated = now_ts;
+        quota.subscription_tier = Some("PRO".into());
+        quota.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".into(),
+            description: None,
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-weekly".into(),
+                window: "weekly".into(),
+                remaining_fraction: 1.0,
+                reset_time: floating_reset,
+                observed_at: Some(now_ts * 1000),
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        quota.models = vec![make_test_model_quota("gemini-3.8-flash-low", 100)];
+
+        let selected =
+            select_models_for_manual_warmup_detailed(&quota, false, &[], "u@example.com", now_ts);
+        assert_eq!(selected.len(), 1, "selected={:?}", selected);
+        assert_eq!(selected[0].1, "gemini-3.8-flash-low");
+        assert!(
+            selected[0]
+                .3
+                .contains(&"u@example.com:gemini-weekly:weekly:initial".to_string()),
+            "manual warmup must carry scheduler-compatible weekly history keys: {:?}",
+            selected[0].3
+        );
+    }
+
+    #[tokio::test]
+    async fn load_code_assist_retries_consumer_track_and_preserves_gcp_accounts() {
+        use axum::{extract::Path, http::HeaderMap, routing::post, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let consumer_load_calls = Arc::new(AtomicUsize::new(0));
+        let consumer_load_calls_srv = consumer_load_calls.clone();
+        let app = Router::new()
+            .route(
+                "/load/:case",
+                post(move |Path(case): Path<String>, headers: HeaderMap| {
+                    let consumer_load_calls = consumer_load_calls_srv.clone();
+                    async move {
+                        let is_consumer = headers
+                            .get("x-aicode-account-track")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("consumer");
+                        if is_consumer {
+                            consumer_load_calls.fetch_add(1, Ordering::SeqCst);
+                        }
+                        match (case.as_str(), is_consumer) {
+                            ("unified", false)
+                            | ("workspace", false)
+                            | ("gcp-unassigned", false)
+                            | ("gcp-unassigned", true) => axum::Json(json!({
+                                "allowedTiers": [{ "id": "standard-tier", "isDefault": true, "usesGcpTos": true }],
+                                "ineligibleTiers": [{
+                                    "reasonCode": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
+                                    "tierId": "free-tier"
+                                }],
+                                "isWorkspaceUser": false
+                            })),
+                            ("unified", true) => axum::Json(json!({
+                                "cloudaicompanionProject": "aicode-consumers",
+                                "currentTier": { "id": "free-tier", "name": "Antigravity" },
+                                "paidTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+                                "allowedTiers": [{ "id": "free-tier" }, { "id": "standard-tier" }],
+                                "isWorkspaceUser": false
+                            })),
+                            ("workspace", true) => axum::Json(json!({
+                                "cloudaicompanionProject": "aicode-consumers",
+                                "isWorkspaceUser": true,
+                                "paidTier": { "id": "ws-gemini-teams-standard-tier" },
+                                "currentTier": { "id": "free-tier" }
+                            })),
+                            ("corp", false) => axum::Json(json!({
+                                "cloudaicompanionProject": "corp-gcp-project",
+                                "currentTier": { "id": "standard-tier" }
+                            })),
+                            _ => panic!("unexpected loadCodeAssist call: {case}, consumer={is_consumer}"),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/:call",
+                axum::routing::get(|Path(call): Path<String>| async move {
+                    match call.as_str() {
+                        "unlicensed:fetchLicenses" => Ok(axum::Json(json!({ "licenses": [] }))),
+                        "licensed:fetchLicenses" => Ok(axum::Json(json!({ "licenses": [{
+                            "userTier": "gcp-ge-plus-tier",
+                            "projectId": "licensed-project",
+                            "location": "global"
+                        }]}))),
+                        _ => Err(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+                    }
+                }),
+            )
+            .route(
+                "/models",
+                post(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get("x-aicode-account-track")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("consumer")
+                    );
+                    axum::Json(json!({
+                        "models": {
+                            "gemini-4-neon-high": {
+                                "model": "MODEL_PLACEHOLDER_M421",
+                                "quotaInfo": {
+                                    "remainingFraction": 0.96,
+                                    "resetTime": "2026-12-23T06:32:37Z"
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/summary",
+                post(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get("x-aicode-account-track")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("consumer")
+                    );
+                    axum::Json(json!({
+                        "groups": [{
+                            "displayName": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "bucketId": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remainingFraction": 0.52,
+                                    "resetTime": "2026-12-28T05:48:40Z"
+                                },
+                                {
+                                    "bucketId": "gemini-5h",
+                                    "window": "5h",
+                                    "remainingFraction": 0.96,
+                                    "resetTime": "2026-12-23T06:32:37Z"
+                                }
+                            ]
+                        }]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let health =
+            crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
+
+        let unlicensed = format!("http://{addr}/unlicensed");
+
+        let result = tokio::time::timeout(Duration::from_secs(12), async {
+            let unified_url = format!("http://{addr}/load/unified");
+            let (project, tier, raw_tier) = fetch_project_from_endpoints(
+                &client,
+                &health,
+                &[&unified_url],
+                "fixture-token",
+                "unified@example.invalid",
+                false,
+                &unlicensed,
+                None,
+            )
+            .await;
+            assert_eq!(project.as_deref(), Some("aicode-consumers"));
+            assert_eq!(tier.as_deref(), Some("PRO"));
+            assert_eq!(raw_tier.as_deref(), Some("g1-pro-tier"));
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 1);
+
+            let models_url = format!("http://{addr}/models");
+            let summary_url = format!("http://{addr}/summary");
+            let (quota, resolved_project) = fetch_quota_from_endpoints(
+                &client,
+                &health,
+                &[&models_url],
+                &[&summary_url],
+                "fixture-token",
+                "unified@example.invalid",
+                None,
+                project,
+                tier,
+                raw_tier,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resolved_project.as_deref(), Some("aicode-consumers"));
+            assert_eq!(quota.subscription_tier.as_deref(), Some("PRO"));
+            assert_eq!(quota.quota_groups.as_ref().unwrap().len(), 1);
+            assert_eq!(
+                quota.quota_groups.as_ref().unwrap()[0].display_name,
+                "Gemini Models"
+            );
+
+            let ws_url = format!("http://{addr}/load/workspace");
+            let (ws_project, ws_tier, ws_raw) = fetch_project_from_endpoints(
+                &client,
+                &health,
+                &[&ws_url],
+                "fixture-token",
+                "workspace@example.invalid",
+                false,
+                &unlicensed,
+                None,
+            )
+            .await;
+            assert_eq!(ws_project.as_deref(), Some("aicode-consumers"));
+            assert_eq!(ws_tier.as_deref(), Some("TEAMS STANDARD"));
+            assert_eq!(ws_raw.as_deref(), Some("ws-gemini-teams-standard-tier"));
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 2);
+
+            let corp_url = format!("http://{addr}/load/corp");
+            let (corp_project, corp_tier, _) = fetch_project_from_endpoints(
+                &client,
+                &health,
+                &[&corp_url],
+                "fixture-token",
+                "corp@example.invalid",
+                false,
+                &unlicensed,
+                None,
+            )
+            .await;
+            assert_eq!(corp_project.as_deref(), Some("corp-gcp-project"));
+            assert_eq!(corp_tier.as_deref(), Some("ENTERPRISE"));
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 2);
+
+            let unassigned_url = format!("http://{addr}/load/gcp-unassigned");
+            let (unassigned_project, unassigned_tier, _) = fetch_project_from_endpoints(
+                &client,
+                &health,
+                &[&unassigned_url],
+                "fixture-token",
+                "unassigned@example.invalid",
+                false,
+                &unlicensed,
+                None,
+            )
+            .await;
+            assert_eq!(unassigned_project, None);
+            assert_eq!(unassigned_tier.as_deref(), Some("FREE"));
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 3);
+
+            // The consumer track would accept this account, so only the license keeps it enterprise.
+            let resolve = |license_api: &'static str, bound: Option<&'static str>| {
+                let (client, health, url) = (&client, &health, &unified_url);
+                async move {
+                    fetch_project_from_endpoints(
+                        client,
+                        health,
+                        &[url.as_str()],
+                        "fixture-token",
+                        "licensed@example.invalid",
+                        false,
+                        &format!("http://{addr}/{license_api}"),
+                        bound,
+                    )
+                    .await
+                }
+            };
+            for bound in [None, Some("licensed-project")] {
+                let (project, tier, raw_tier) = resolve("licensed", bound).await;
+                assert_eq!(project.as_deref(), Some("licensed-project"));
+                assert_eq!(tier.as_deref(), Some("ENTERPRISE"));
+                assert_eq!(raw_tier.as_deref(), Some("ENTERPRISE"));
+            }
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 3);
+
+            // A failed lookup never replaces an explicit GCP project ...
+            let (project, _, _) = resolve("failing", Some("licensed-project")).await;
+            assert_eq!(project, None);
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 3);
+            // ... but must not block personal accounts from reaching the consumer track.
+            let (project, tier, _) = resolve("failing", None).await;
+            assert_eq!(project.as_deref(), Some("aicode-consumers"));
+            assert_eq!(tier.as_deref(), Some("PRO"));
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 4);
+        })
+        .await;
+        server.abort();
+        result.expect("quota consumer-track regression test timed out");
+    }
+    #[tokio::test]
+    async fn enterprise_models_replace_legacy_catalog_and_survive_lookup_failures() {
+        use axum::{extract::RawQuery, routing::get, Router};
+
+        let app = Router::new()
+            .route(
+                "/ok/projects/corp/locations/:call",
+                get(|RawQuery(query): RawQuery| async move {
+                    assert_eq!(
+                        query.as_deref(),
+                        Some("entitlement.userTier=gcp-ge-plus-tier")
+                    );
+                    axum::Json(json!({
+                        "availableExperiences": [
+                            {
+                                "name": "gemini-4-carbon-medium",
+                                "model": {
+                                    "displayName": "Gemini Carbon (Medium)",
+                                    "inputTokenLimit": 1048576,
+                                    "outputTokenLimit": 65536,
+                                    "supportedFeatures": ["IMAGE_INPUT", "THINKING"],
+                                    "supportedMimeTypes": ["image/png"]
+                                },
+                                "surfaceConfig": { "clientModelEnumName": "MODEL_PLACEHOLDER_M437" }
+                            },
+                            { "name": "gemini-3.8-flash-high" },
+                            { "name": "gemini-2.5-pro" },
+                            { "unexpected": true }
+                        ],
+                        "agySurfaceConfig": {
+                            "agentExperiences": { "experienceNames": ["gemini-4-carbon-medium"] }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/empty/projects/corp/locations/:call",
+                get(|| async { axum::Json(json!({})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let license = business_ai_code::EnterpriseLicense {
+            project_id: "corp".into(),
+            user_tier: "gcp-ge-plus-tier".into(),
+            location: "global".into(),
+        };
+        let model = |name: &str, percentage: i32| crate::models::quota::ModelQuota {
+            name: name.into(),
+            percentage,
+            reset_time: "2026-12-28T05:48:40Z".into(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        };
+        let refresh = |api: &'static str, previous: Vec<crate::models::quota::ModelQuota>| {
+            let (client, license, model) = (&client, &license, &model);
+            async move {
+                let mut quota = QuotaData::new();
+                quota.add_model(model("gemini-3.8-flash-high", 40));
+                quota.add_model(model("claude-opus-5-5-medium", 90));
+                apply_enterprise_models(
+                    client,
+                    &format!("http://{addr}/{api}"),
+                    "fixture-token",
+                    "corp@example.invalid",
+                    license,
+                    previous,
+                    &mut quota,
+                )
+                .await;
+                quota.models
+            }
+        };
+        let names = |models: &[crate::models::quota::ModelQuota]| {
+            models.iter().map(|m| m.name.clone()).collect::<Vec<_>>()
+        };
+
+        let models = refresh("ok", vec![]).await;
+        assert_eq!(
+            names(&models),
+            ["gemini-4-carbon-medium", "gemini-3.8-flash-high"]
+        );
+        let carbon = &models[0];
+        assert_eq!(carbon.percentage, 100);
+        assert_eq!(carbon.max_tokens, Some(1048576));
+        assert_eq!(carbon.supports_images, Some(true));
+        assert_eq!(carbon.recommended, Some(true));
+        assert_eq!(carbon.model.as_deref(), Some("MODEL_PLACEHOLDER_M437"));
+        assert_eq!(models[1].percentage, 40, "known quota must be kept");
+        assert_eq!(models[1].recommended, Some(false));
+
+        for unavailable in ["empty", "missing"] {
+            let kept = refresh(unavailable, vec![model("gemini-4-carbon-medium", 70)]).await;
+            assert_eq!(names(&kept), ["gemini-4-carbon-medium"]);
+            assert_eq!(kept[0].percentage, 70);
+            assert_eq!(
+                names(&refresh(unavailable, vec![]).await),
+                ["gemini-3.8-flash-high", "claude-opus-5-5-medium"]
+            );
+        }
+        server.abort();
+    }
+    #[tokio::test]
+    async fn enterprise_ban_probe_uses_the_licensed_endpoint_and_an_available_model() {
+        use axum::{extract::Path, http::StatusCode, routing::get, Json, Router};
+
+        // `/:api` selects the catalog; only experiences in it may be used for the probe.
+        let app = Router::new().route(
+            "/:api/projects/corp/locations/:call",
+            get(|Path((api, _)): Path<(String, String)>| async move {
+                if api == "down" {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                Ok(Json(json!({
+                    "availableExperiences": [
+                        { "name": "gemini-3-pro-image" },
+                        { "name": "gemini-4-carbon-medium" },
+                        { "name": "gemini-3.8-flash-low" }
+                    ],
+                    "agySurfaceConfig": { "agentExperiences": {
+                        "experienceNames": ["gemini-4-carbon-medium", "gemini-3.8-flash-low"]
+                    }}
+                })))
+            })
+            .post(
+                |Path((_, call)): Path<(String, String)>, Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(call, "global:generateContent");
+                    assert!(body.get("request").is_none(), "envelope must be converted");
+                    assert_eq!(body["entitlement"]["userTier"], "gcp-ge-plus-tier");
+                    match body["aicode"]["experience"].as_str() {
+                        Some("gemini-4-carbon-medium" | "gemini-3.8-flash-low") => {
+                            Ok(Json(json!({ "candidates": [] })))
+                        }
+                        _ => Err((
+                            StatusCode::FORBIDDEN,
+                            Json(json!({ "error": { "code": 403, "status": "PERMISSION_DENIED" } })),
+                        )),
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let license = business_ai_code::EnterpriseLicense {
+            project_id: "corp".into(),
+            user_tier: "gcp-ge-plus-tier".into(),
+            location: "global".into(),
+        };
+        let probe = |api: &'static str, model: &'static str| {
+            let (client, license) = (&client, &license);
+            async move {
+                probe_enterprise_ban(
+                    client,
+                    &format!("http://{addr}/{api}"),
+                    "fixture-token",
+                    None,
+                    license,
+                    json!({ "model": model, "project": "corp", "request": { "contents": [] } }),
+                )
+                .await
+            }
+        };
+
+        for (api, model, healthy) in [
+            ("up", "gemini-3.8-flash-low", true),
+            ("up", "not-licensed", true),
+            ("down", "gemini-3.8-flash-low", true),
+            // A plain 403 is still inconclusive and must never unlock an account.
+            ("down", "not-licensed", false),
+        ] {
+            let outcome = probe(api, model).await;
+            assert_eq!(
+                matches!(outcome, BanProbeOutcome::Healthy),
+                healthy,
+                "{api}/{model}: {outcome:?}"
+            );
+        }
+        server.abort();
     }
 }

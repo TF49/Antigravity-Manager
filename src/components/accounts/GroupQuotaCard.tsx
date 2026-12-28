@@ -6,6 +6,7 @@ import { getQuotaColor, formatTimeRemaining, getTimeRemainingColor, getWeeklyRes
 import type { GroupQuotaSummary } from '../../utils/quotaDisplay';
 import type { LiveLimitStatus } from '../../types/account';
 import { getLiveLimitState } from '../../utils/liveLimit';
+import { useNowTick } from '../../hooks/useNowTick';
 
 interface GroupQuotaCardProps {
     summary: GroupQuotaSummary;
@@ -17,14 +18,15 @@ interface GroupQuotaCardProps {
 
 export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: GroupQuotaCardProps) {
     const { t } = useTranslation();
-    const liveState = getLiveLimitState(liveLimit);
+    const nowMs = useNowTick();
+    const liveState = getLiveLimitState(liveLimit, nowMs);
     const isUnavailable = liveState.isActive || summary.isWeeklyExhausted;
 
     const fiveHour = summary.fiveHour;
     const weekly = summary.weekly;
     const fiveHourPercentage = fiveHour?.percentage ?? 0;
     const weeklyPercentage = weekly?.percentage ?? 0;
-    const weeklyHighlight = weekly ? getWeeklyResetHighlight(weekly.resetTime, weeklyPercentage) : 'none';
+    const weeklyHighlight = weekly ? getWeeklyResetHighlight(weekly.resetTime, weeklyPercentage, nowMs) : 'none';
 
     const label =
         summary.key === 'gemini'
@@ -45,7 +47,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
         const pctLine = t('accounts.remaining_quota', '剩余配额: {{percentage}}%', { percentage: currentPercentage });
         const resetTime = windowType === '5h' ? fiveHour?.resetTime : weekly?.resetTime;
         const timeLine = resetTime
-            ? t('accounts.reset_in', '重置: {{time}}', { time: formatTimeRemaining(resetTime) })
+            ? t('accounts.reset_in', '重置: {{time}}', { time: formatTimeRemaining(resetTime, nowMs) })
             : '';
         const models = summary.supportedModels && summary.supportedModels.length > 0
             ? `\n${t('accounts.supported_official_models', '支持官方模型 ({{count}}个):', { count: summary.supportedModels.length })}\n• ${summary.supportedModels.join('\n• ')}`
@@ -76,7 +78,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
 
     const getTimeColorClass = (time?: string) => {
         if (!time) return 'text-gray-300 dark:text-gray-600';
-        const color = getTimeRemainingColor(time);
+        const color = getTimeRemainingColor(time, nowMs);
         switch (color) {
             case 'success': return 'text-emerald-600 dark:text-emerald-400';
             case 'warning': return 'text-amber-600 dark:text-amber-400';
@@ -123,7 +125,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                             {fiveHour.resetTime ? (
                                 <span className={cn("flex items-center gap-0.5 font-medium transition-colors whitespace-nowrap", getTimeColorClass(fiveHour.resetTime))}>
                                     <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                                    {formatTimeRemaining(fiveHour.resetTime)}
+                                    {formatTimeRemaining(fiveHour.resetTime, nowMs)}
                                 </span>
                             ) : (
                                 <span className="text-gray-600 dark:text-gray-400 italic">N/A</span>
@@ -208,7 +210,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                                     )}
                                 >
                                     <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                                    {formatTimeRemaining(weekly.resetTime)}
+                                    {formatTimeRemaining(weekly.resetTime, nowMs)}
                                 </span>
                             ) : (
                                 <span className="text-gray-600 dark:text-gray-400 italic">N/A</span>

@@ -1,5 +1,5 @@
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
-import { getCurrentWindow } from '@tauri-apps/api/window';
+import { listen } from '@tauri-apps/api/event';
 import Navbar from '../navbar/Navbar';
 import BackgroundTaskRunner from '../common/BackgroundTaskRunner';
 import ToastContainer from '../common/ToastContainer';
@@ -11,7 +11,7 @@ import { PedalNoticeModal } from '../pedal/PedalNoticeModal';
 import { PedalBanner } from '../pedal/PedalBanner';
 import MiniView from './MiniView';
 import { useEffect, useRef } from 'react';
-import { isMac, isTauri } from '../../utils/env';
+import { isTauri } from '../../utils/env';
 import { ensureFullViewState } from '../../utils/windowManager';
 import { getAccountTier } from '../../types/account';
 import { getGroupQuotaSummaries } from '../../utils/quotaDisplay';
@@ -21,8 +21,29 @@ function Layout() {
     const navigate = useNavigate();
     const { isMiniView } = useViewStore();
     const { accounts, updateAccountPriority, toggleProxyStatus } = useAccountStore();
-    const { active, checkCandidates, checkAndAutoRecover } = usePedalModeStore();
+    const { active, checkCandidates, checkAndAutoRecover, syncFromBackend } = usePedalModeStore();
     const prevFingerprintRef = useRef<string>('');
+
+    // 启动及轻量模式重建主窗口时，与后端持久化蹬额度状态对齐，并监听后端自动退出事件
+    useEffect(() => {
+        void syncFromBackend();
+        if (!isTauri()) return;
+        let unlisten: (() => void) | null = null;
+        let cancelled = false;
+        listen('pedal://updated', () => {
+            void syncFromBackend();
+        }).then((fn) => {
+            if (cancelled) {
+                fn();
+            } else {
+                unlisten = fn;
+            }
+        }).catch(() => {});
+        return () => {
+            cancelled = true;
+            if (unlisten) unlisten();
+        };
+    }, [syncFromBackend]);
 
     // 蹬额度模式：账号状态变化或配额刷新时自动检测（基于配额关键指标指纹防抖防重入）
     useEffect(() => {
@@ -84,27 +105,8 @@ function Layout() {
         );
     }
 
-    const showMacOverlayDragBar = isTauri() && isMac();
-
     return (
         <div className="h-screen flex flex-col bg-[#FAFBFC] dark:bg-base-300">
-            {/* macOS Overlay 标题栏专用窗口拖拽区域 */}
-            {showMacOverlayDragBar && (
-                <div
-                    className="fixed top-0 left-0 right-0 h-9"
-                    style={{
-                        zIndex: 20,
-                        backgroundColor: 'rgba(0,0,0,0.001)',
-                        cursor: 'default',
-                        userSelect: 'none',
-                        WebkitUserSelect: 'none'
-                    }}
-                    data-tauri-drag-region
-                    onMouseDown={() => {
-                        getCurrentWindow().startDragging();
-                    }}
-                />
-            )}
             <BackgroundTaskRunner />
             <ToastContainer />
             <PedalNoticeModal />

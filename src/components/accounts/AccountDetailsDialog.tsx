@@ -3,6 +3,7 @@ import { X, Clock, AlertCircle, Bot, Ban, ExternalLink, Copy, Plus, Check, Shiel
 import { createPortal } from 'react-dom';
 import { Account, getAccountTier, getTierLabel, ModelPriorities, ModelAccessMode, ModelAccessRule } from '../../types/account';
 import { formatDate, formatTimeRemaining } from '../../utils/format';
+import { useNowTick } from '../../hooks/useNowTick';
 import { useTranslation } from 'react-i18next';
 import { MODEL_CONFIG, sortModels } from '../../config/modelConfig';
 import { isSupportedDisplayModel } from '../../utils/quotaDisplay';
@@ -44,6 +45,7 @@ export default function AccountDetailsDialog({
     onEditGroup,
 }: AccountDetailsDialogProps) {
     const { t } = useTranslation();
+    const nowMs = useNowTick(undefined, Boolean(account));
     const [activeTab, setActiveTab] = useState<'basic' | 'detailed'>('basic');
     const [priorityInput, setPriorityInput] = useState('50');
     const [geminiPriorityInput, setGeminiPriorityInput] = useState('');
@@ -1294,7 +1296,7 @@ export default function AccountDetailsDialog({
                                                     </div>
                                                     {model.reset_time && (
                                                         <span className="shrink-0 font-medium text-gray-500 dark:text-gray-400 ml-1">
-                                                            {formatTimeRemaining(model.reset_time)}
+                                                            {formatTimeRemaining(model.reset_time, nowMs)}
                                                         </span>
                                                     )}
                                                 </div>
@@ -1377,7 +1379,7 @@ export default function AccountDetailsDialog({
                                                             </div>
                                                             {bucket.reset_time && (
                                                                 <span className="shrink-0 font-medium text-gray-600 dark:text-gray-400 ml-1">
-                                                                    {formatTimeRemaining(bucket.reset_time)}
+                                                                    {formatTimeRemaining(bucket.reset_time, nowMs)}
                                                                 </span>
                                                             )}
                                                         </div>

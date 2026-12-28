@@ -4,15 +4,51 @@
 //! 确保无论在无头模式 (`--headless`) 还是 GUI 模式下均能独立且定时地刷新账号配额；
 //! 同时收敛全局定时刷新权威来源，避免多前端窗口（如主窗口 + 悬浮窗）并发重复轮询。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
+use once_cell::sync::Lazy;
+
+use crate::models::quota::parse_reset_timestamp;
 use crate::modules::{config, logger};
 
 /// 启动后给账号索引加载留出的短暂等待
 const INITIAL_STARTUP_DELAY: Duration = Duration::from_secs(5);
 /// 调度器状态检测轮询步长（秒）
 const POLL_INTERVAL_SECS: u64 = 10;
+/// 倒计时归零后等待上游翻桶的宽限时间（秒）
+const EXPIRED_RESET_GRACE_SECS: i64 = 5;
+/// 到期定向补刷扫描节流间隔（秒），避免 10 秒心跳持续读取账号文件
+const EXPIRED_RESET_SCAN_INTERVAL_SECS: i64 = 30;
+/// 单个账号到期定向刷新的基础重试冷却时间（秒），防止上游延迟翻桶或网络失败导致高频刷屏
+const EXPIRED_RESET_RETRY_COOLDOWN_SECS: i64 = 120;
+/// 到期定向刷新指数退避后的最大冷却时间（秒），避免沿用陈旧 reset_time 的账号无限高频重试
+const EXPIRED_RESET_MAX_RETRY_COOLDOWN_SECS: i64 = 1800;
+
+/// 单账号到期定向刷新尝试记录：连续未翻桶时按指数退避拉长重试间隔。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExpiredResetAttempt {
+    pub last_ts: i64,
+    pub streak: u32,
+}
+
+impl ExpiredResetAttempt {
+    pub(crate) fn new(last_ts: i64, streak: u32) -> Self {
+        Self {
+            last_ts,
+            streak: streak.max(1),
+        }
+    }
+
+    fn cooldown_secs(self) -> i64 {
+        let shift = self.streak.saturating_sub(1).min(8);
+        EXPIRED_RESET_RETRY_COOLDOWN_SECS
+            .saturating_mul(1_i64 << shift)
+            .min(EXPIRED_RESET_MAX_RETRY_COOLDOWN_SECS)
+    }
+}
 
 /// 单进程只允许启动一次后台定时器
 static AUTO_REFRESH_STARTED: AtomicBool = AtomicBool::new(false);
@@ -22,6 +58,9 @@ static LAST_REFRESH_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
 static LAST_ACTIVE_REFRESH_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
 /// 标识当前是否有全量刷新任务正在执行中，防止慢速网络下多轮任务重叠并发
 static IS_REFRESHING: AtomicBool = AtomicBool::new(false);
+/// 记录每个账号最近一次到期定向刷新尝试及连续未解决次数
+static EXPIRED_RESET_ATTEMPTS: Lazy<Mutex<HashMap<String, ExpiredResetAttempt>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// 后台自动刷新动作类型（支持区分活跃账号与其余闲置账号，Ref #4206）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +188,135 @@ pub fn try_acquire_refresh_lock() -> Option<RefreshLockGuard> {
     }
 }
 
+fn should_scan_expired_resets(
+    auto_refresh_enabled: bool,
+    silent_mode: bool,
+    refresh_interval_mins: i32,
+    currently_refreshing: bool,
+    last_scan_ts: i64,
+    now_ts: i64,
+) -> bool {
+    auto_refresh_enabled
+        && !silent_mode
+        && refresh_interval_mins > 0
+        && !currently_refreshing
+        && now_ts.saturating_sub(last_scan_ts) >= EXPIRED_RESET_SCAN_INTERVAL_SECS
+}
+
+/// 判断单个账号是否存在“有消耗且已跨过重置时间点”的配额桶/模型（纯函数，不发网络请求）。
+///
+/// 要求：
+/// 1. 账号非停用/封禁/代理禁用/验证锁/403 受限；
+/// 2. 目标桶剩余比例 `< 100%`（忽略满额闲置号的浮动重置时间，避免无意义请求）；
+/// 3. 上次观测时重置时间仍在未来（`observed_ts < reset_ts`），且当前时间已越过
+///    `reset_ts + EXPIRED_RESET_GRACE_SECS`。
+pub(crate) fn account_has_expired_depleted_reset(
+    account: &crate::models::Account,
+    now_ts: i64,
+) -> bool {
+    if account.disabled
+        || account.banned
+        || account.proxy_disabled
+        || account.is_validation_block_active(now_ts)
+    {
+        return false;
+    }
+    let Some(quota) = account.quota.as_ref() else {
+        return false;
+    };
+    if quota.is_forbidden {
+        return false;
+    }
+
+    let last_updated = quota.last_updated;
+    let mut saw_group_bucket = false;
+    if let Some(groups) = quota.quota_groups.as_deref() {
+        for group in groups {
+            for bucket in &group.buckets {
+                saw_group_bucket = true;
+                if bucket.remaining_fraction >= 0.999 {
+                    continue;
+                }
+                let observed_ts = bucket
+                    .observed_at
+                    .map(|ms| ms / 1000)
+                    .unwrap_or(last_updated);
+                if let Some(reset_ts) = parse_reset_timestamp(&bucket.reset_time) {
+                    if observed_ts < reset_ts
+                        && now_ts >= reset_ts.saturating_add(EXPIRED_RESET_GRACE_SECS)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if saw_group_bucket {
+        return false;
+    }
+    for model in &quota.models {
+        if model.percentage >= 100 {
+            continue;
+        }
+        if let Some(reset_ts) = parse_reset_timestamp(&model.reset_time) {
+            if last_updated < reset_ts
+                && now_ts >= reset_ts.saturating_add(EXPIRED_RESET_GRACE_SECS)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 筛选出所有需要到点定向刷新的账号 ID（叠加单账号重试冷却防抖）。
+pub(crate) fn collect_expired_reset_account_ids(
+    accounts: &[crate::models::Account],
+    now_ts: i64,
+    recent_attempts: &HashMap<String, ExpiredResetAttempt>,
+) -> Vec<String> {
+    accounts
+        .iter()
+        .filter(|acc| {
+            let in_cooldown = recent_attempts.get(&acc.id).is_some_and(|attempt| {
+                now_ts.saturating_sub(attempt.last_ts) < attempt.cooldown_secs()
+            });
+            !in_cooldown && account_has_expired_depleted_reset(acc, now_ts)
+        })
+        .map(|acc| acc.id.clone())
+        .collect()
+}
+
+fn snapshot_expired_reset_attempts() -> HashMap<String, ExpiredResetAttempt> {
+    EXPIRED_RESET_ATTEMPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn record_expired_reset_attempts(ids: &[String], now_ts: i64) {
+    let mut map = EXPIRED_RESET_ATTEMPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for id in ids {
+        let streak = map
+            .get(id)
+            .map(|attempt| attempt.streak.saturating_add(1))
+            .unwrap_or(1);
+        map.insert(id.clone(), ExpiredResetAttempt::new(now_ts, streak));
+    }
+    let prune_cutoff =
+        now_ts.saturating_sub(EXPIRED_RESET_MAX_RETRY_COOLDOWN_SECS.saturating_mul(2));
+    map.retain(|_, attempt| attempt.last_ts >= prune_cutoff);
+}
+
+fn clear_expired_reset_attempts() {
+    EXPIRED_RESET_ATTEMPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// 启动后台自动配额刷新调度协程
 pub fn start_auto_refresh(
     app_handle: Option<tauri::AppHandle>,
@@ -178,6 +346,7 @@ pub fn start_auto_refresh(
 
         let mut cached_config: Option<crate::models::AppConfig> = None;
         let mut consecutive_config_errors = 0u32;
+        let mut last_expired_reset_scan = 0i64;
 
         loop {
             interval.tick().await;
@@ -210,15 +379,18 @@ pub fn start_auto_refresh(
             let last_active = get_last_active_refresh_timestamp();
 
             // 检测系统时钟回拨（如休眠唤醒、NTP对时修正），重置权威锚点避免调度死锁
-            if last_full > now || last_active > now {
+            if last_full > now || last_active > now || last_expired_reset_scan > now {
                 logger::log_warn(
                     "[AutoRefresh] System clock moved backward; resetting refresh anchor to current time",
                 );
                 record_refresh_timestamp(now);
+                clear_expired_reset_attempts();
+                last_expired_reset_scan = 0;
             }
 
+            let effective_silent = config::is_silent_mode_effective(&app_config);
             let action = resolve_auto_refresh_action(
-                !config::is_silent_mode_effective(&app_config) && app_config.auto_refresh,
+                !effective_silent && app_config.auto_refresh,
                 app_config.refresh_interval,
                 app_config.idle_refresh_interval,
                 now,
@@ -228,7 +400,62 @@ pub fn start_auto_refresh(
             );
 
             match action {
-                AutoRefreshAction::None => {}
+                AutoRefreshAction::None => {
+                    // 定向到点补刷 (Ref #4356)：当自动刷新开启且非静默模式时，检测本地缓存中
+                    // 有消耗且刚刚跨过 reset_time 的账号，仅对该单个/少量到期账号触发定向刷新，
+                    // 避免倒计时归零后卡在 0h 0m / 0% 干等下一轮全量周期。
+                    if should_scan_expired_resets(
+                        app_config.auto_refresh,
+                        effective_silent,
+                        app_config.refresh_interval,
+                        is_refreshing(),
+                        last_expired_reset_scan,
+                        now,
+                    ) {
+                        last_expired_reset_scan = now;
+                        if let Ok(accounts) =
+                            crate::modules::account::list_accounts_for_reset_expiry()
+                        {
+                            let attempts = snapshot_expired_reset_attempts();
+                            let expired_ids =
+                                collect_expired_reset_account_ids(&accounts, now, &attempts);
+                            if !expired_ids.is_empty() {
+                                if let Some(guard) = try_acquire_refresh_lock() {
+                                    record_expired_reset_attempts(&expired_ids, now);
+                                    logger::log_info(&format!(
+                                        "[AutoRefresh] ⏰ Detected {} account(s) past quota reset deadline; triggering targeted refresh...",
+                                        expired_ids.len()
+                                    ));
+                                    let state_clone = proxy_state.clone();
+                                    let handle_clone = app_handle.clone();
+                                    tokio::spawn(async move {
+                                        let _task_guard = guard;
+                                        match crate::commands::refresh_accounts_quotas_targeted_internal(
+                                            &state_clone,
+                                            handle_clone,
+                                            &expired_ids,
+                                        )
+                                        .await
+                                        {
+                                            Ok(stats) => {
+                                                logger::log_info(&format!(
+                                                    "[AutoRefresh] ✅ Targeted reset-expiry refresh completed: {}/{} success, {} failed",
+                                                    stats.success, stats.total, stats.failed
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                logger::log_warn(&format!(
+                                                    "[AutoRefresh] ❌ Targeted reset-expiry refresh failed: {}",
+                                                    e
+                                                ));
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 AutoRefreshAction::Full => {
                     if let Some(guard) = try_acquire_refresh_lock() {
                         let effective_mins = app_config
@@ -245,7 +472,7 @@ pub fn start_auto_refresh(
 
                         tokio::spawn(async move {
                             let _task_guard = guard;
-                            match crate::commands::refresh_all_quotas_internal(
+                            match crate::commands::refresh_all_quotas_background_internal(
                                 &state_clone,
                                 handle_clone,
                             )
@@ -615,5 +842,247 @@ mod tests {
             get_last_refresh_timestamp(),
             false
         ));
+    }
+
+    #[test]
+    fn test_collect_expired_reset_account_ids_targets_only_depleted_past_reset_accounts() {
+        use crate::models::quota::{ModelQuota, QuotaBucket, QuotaData, QuotaGroup};
+        use crate::models::{Account, TokenData};
+
+        let make_account = |id: &str, rem: f64, reset: &str, observed_ts: i64| -> Account {
+            let token = TokenData::new(
+                "at".into(),
+                "rt".into(),
+                3600,
+                Some(format!("{id}@example.com")),
+                Some("pid".into()),
+                None,
+                false,
+                None,
+            );
+            let mut acc = Account::new(id.into(), format!("{id}@example.com"), token);
+            let mut q = QuotaData::new();
+            q.last_updated = observed_ts;
+            q.quota_groups = Some(vec![QuotaGroup {
+                display_name: "Gemini Models".into(),
+                description: None,
+                buckets: vec![QuotaBucket {
+                    bucket_id: "gemini-5h".into(),
+                    window: "5h".into(),
+                    remaining_fraction: rem,
+                    reset_time: reset.into(),
+                    observed_at: Some(observed_ts * 1000),
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                }],
+            }]);
+            acc.quota = Some(q);
+            acc
+        };
+
+        let reset_ts = chrono::DateTime::parse_from_rfc3339("2026-12-24T19:45:20Z")
+            .unwrap()
+            .timestamp();
+        let observed_before = reset_ts - 3600;
+
+        // 1. Depleted bucket that just crossed reset + grace -> MUST trigger
+        let expired_depleted =
+            make_account("expired", 0.0, "2026-12-24T19:45:20Z", observed_before);
+        // 2. Full (100%) idle bucket whose floating reset passed -> MUST skip
+        let expired_full = make_account("full-idle", 1.0, "2026-12-24T19:45:20Z", observed_before);
+        // 3. Depleted bucket already refreshed AFTER reset_ts -> MUST skip
+        let already_refreshed =
+            make_account("refreshed", 0.2, "2026-12-24T19:45:20Z", reset_ts + 10);
+        // 4. Disabled account -> MUST skip
+        let mut disabled = make_account("disabled", 0.0, "2026-12-24T19:45:20Z", observed_before);
+        disabled.disabled = true;
+        // 5. Fallback account without quota_groups (models only) -> MUST trigger
+        let mut models_only = make_account("models-only", 0.0, "", observed_before);
+        models_only.quota.as_mut().unwrap().quota_groups = None;
+        models_only.quota.as_mut().unwrap().models.push(ModelQuota {
+            name: "gemini-3.8-flash".into(),
+            percentage: 40,
+            reset_time: "2026-12-24T19:45:20Z".into(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        });
+
+        let accounts = vec![
+            expired_depleted,
+            expired_full,
+            already_refreshed,
+            disabled,
+            models_only,
+        ];
+        let empty = HashMap::new();
+
+        // Within grace window (< 5s past reset): not yet due
+        assert!(collect_expired_reset_account_ids(&accounts, reset_ts + 4, &empty).is_empty());
+
+        // Past grace window: picks only expired + models-only
+        let picked = collect_expired_reset_account_ids(&accounts, reset_ts + 5, &empty);
+        assert_eq!(
+            picked,
+            vec!["expired".to_string(), "models-only".to_string()]
+        );
+
+        // Per-account cooldown blocks tight re-polling until cooldown expires
+        let attempts = HashMap::from([(
+            "expired".to_string(),
+            ExpiredResetAttempt::new(reset_ts + 5, 1),
+        )]);
+        let during_cd = collect_expired_reset_account_ids(&accounts, reset_ts + 60, &attempts);
+        assert_eq!(during_cd, vec!["models-only".to_string()]);
+
+        let after_cd = collect_expired_reset_account_ids(
+            &accounts,
+            reset_ts + 5 + EXPIRED_RESET_RETRY_COOLDOWN_SECS,
+            &attempts,
+        );
+        assert_eq!(
+            after_cd,
+            vec!["expired".to_string(), "models-only".to_string()]
+        );
+
+        // Repeated attempts with the same stale reset grow the cooldown exponentially and cap it
+        let high_streak = HashMap::from([(
+            "expired".to_string(),
+            ExpiredResetAttempt::new(reset_ts + 5, 6),
+        )]);
+        assert_eq!(
+            collect_expired_reset_account_ids(
+                &accounts,
+                reset_ts + 5 + EXPIRED_RESET_RETRY_COOLDOWN_SECS * 4,
+                &high_streak,
+            ),
+            vec!["models-only".to_string()]
+        );
+        assert_eq!(
+            collect_expired_reset_account_ids(
+                &accounts,
+                reset_ts + 5 + EXPIRED_RESET_MAX_RETRY_COOLDOWN_SECS,
+                &high_streak,
+            ),
+            vec!["expired".to_string(), "models-only".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_should_scan_expired_resets_gate_semantics() {
+        let now = 10_000_i64;
+        assert!(should_scan_expired_resets(
+            true,
+            false,
+            15,
+            false,
+            0,
+            EXPIRED_RESET_SCAN_INTERVAL_SECS
+        ));
+        assert!(!should_scan_expired_resets(false, false, 15, false, 0, now));
+        assert!(!should_scan_expired_resets(true, true, 15, false, 0, now));
+        assert!(!should_scan_expired_resets(true, false, 0, false, 0, now));
+        assert!(!should_scan_expired_resets(true, false, 15, true, 0, now));
+        assert!(!should_scan_expired_resets(
+            true,
+            false,
+            15,
+            false,
+            now - (EXPIRED_RESET_SCAN_INTERVAL_SECS - 1),
+            now
+        ));
+        assert!(!should_scan_expired_resets(
+            true,
+            false,
+            15,
+            false,
+            now + 5,
+            now
+        ));
+    }
+
+    #[test]
+    fn test_expired_reset_attempts_record_prune_and_clear() {
+        clear_expired_reset_attempts();
+        let base = 1_000_000_i64;
+        record_expired_reset_attempts(&["a".into(), "b".into()], base);
+        let snapshot = snapshot_expired_reset_attempts();
+        assert_eq!(snapshot.get("a"), Some(&ExpiredResetAttempt::new(base, 1)));
+        assert_eq!(snapshot.get("b"), Some(&ExpiredResetAttempt::new(base, 1)));
+
+        record_expired_reset_attempts(&["a".into()], base + 200);
+        let snapshot = snapshot_expired_reset_attempts();
+        assert_eq!(
+            snapshot.get("a"),
+            Some(&ExpiredResetAttempt::new(base + 200, 2))
+        );
+
+        let next = base + EXPIRED_RESET_MAX_RETRY_COOLDOWN_SECS * 2 + 500;
+        record_expired_reset_attempts(&["c".into()], next);
+        let snapshot = snapshot_expired_reset_attempts();
+        assert!(!snapshot.contains_key("a"));
+        assert!(!snapshot.contains_key("b"));
+        assert_eq!(snapshot.get("c"), Some(&ExpiredResetAttempt::new(next, 1)));
+
+        clear_expired_reset_attempts();
+        assert!(snapshot_expired_reset_attempts().is_empty());
+    }
+
+    #[test]
+    fn test_collect_expired_reset_account_ids_falls_back_when_groups_have_no_buckets() {
+        use crate::models::quota::{ModelQuota, QuotaData, QuotaGroup};
+        use crate::models::{Account, TokenData};
+
+        let token = TokenData::new(
+            "at".into(),
+            "rt".into(),
+            3600,
+            Some("empty-groups@example.com".into()),
+            Some("pid".into()),
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new(
+            "empty-groups".into(),
+            "empty-groups@example.com".into(),
+            token,
+        );
+        let reset_ts = chrono::DateTime::parse_from_rfc3339("2026-12-24T19:45:20Z")
+            .unwrap()
+            .timestamp();
+        let mut quota = QuotaData::new();
+        quota.last_updated = reset_ts - 3600;
+        quota.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".into(),
+            description: None,
+            buckets: Vec::new(),
+        }]);
+        quota.models.push(ModelQuota {
+            name: "gemini-3.8-flash".into(),
+            percentage: 40,
+            reset_time: "2026-12-24T19:45:20Z".into(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        });
+        account.quota = Some(quota);
+
+        let empty = HashMap::new();
+        let picked = collect_expired_reset_account_ids(&[account], reset_ts + 5, &empty);
+        assert_eq!(picked, vec!["empty-groups".to_string()]);
     }
 }

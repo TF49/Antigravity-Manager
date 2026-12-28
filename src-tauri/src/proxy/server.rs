@@ -1107,6 +1107,12 @@ impl AxumServer {
                 "/proxy/session-bindings/clear",
                 post(admin_clear_proxy_session_bindings),
             )
+            .route(
+                "/proxy/pedal-mode",
+                get(admin_get_pedal_mode_state)
+                    .post(admin_save_pedal_mode_state)
+                    .delete(admin_clear_pedal_mode_state),
+            )
             .route("/proxy/rate-limits", delete(admin_clear_all_rate_limits))
             .route(
                 "/proxy/rate-limits/:accountId",
@@ -2171,8 +2177,18 @@ async fn admin_switch_account(
     }
 }
 
-async fn admin_refresh_all_quotas() -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)>
-{
+async fn admin_refresh_all_quotas(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let _guard = crate::modules::auto_refresh::try_acquire_refresh_lock().ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "A quota refresh task is already in progress, please wait.".to_string(),
+            }),
+        )
+    })?;
+
     logger::log_info("[API] Starting refresh of all account quotas");
     let stats = account::refresh_all_quotas_logic().await.map_err(|e| {
         (
@@ -2180,6 +2196,15 @@ async fn admin_refresh_all_quotas() -> Result<impl IntoResponse, (StatusCode, Js
             Json(ErrorResponse { error: e }),
         )
     })?;
+
+    // 对齐桌面端 refresh_all_quotas_internal：刷新完成后重置后台定时刷新锚点并同步反代内存账号池
+    crate::modules::auto_refresh::record_refresh_timestamp(chrono::Utc::now().timestamp());
+    if let Err(e) = state.token_manager.reload_all_accounts().await {
+        logger::log_warn(&format!(
+            "[API] Failed to reload proxy token pool after quota refresh: {}",
+            e
+        ));
+    }
 
     Ok(Json(stats))
 }
@@ -2845,6 +2870,49 @@ async fn admin_clear_proxy_session_bindings(State(state): State<AppState>) -> im
     StatusCode::OK
 }
 
+async fn admin_get_pedal_mode_state() -> impl IntoResponse {
+    match crate::modules::pedal_mode::load_pedal_mode_state() {
+        Ok(state) => (StatusCode::OK, Json(state)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: e }),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavePedalModePayload {
+    Wrapped {
+        state: crate::modules::pedal_mode::PedalModeBackendState,
+    },
+    Direct(crate::modules::pedal_mode::PedalModeBackendState),
+}
+
+async fn admin_save_pedal_mode_state(
+    Json(payload): Json<SavePedalModePayload>,
+) -> impl IntoResponse {
+    let state = match payload {
+        SavePedalModePayload::Wrapped { state } | SavePedalModePayload::Direct(state) => state,
+    };
+    match crate::modules::pedal_mode::save_pedal_mode_state(state) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response(),
+    }
+}
+
+async fn admin_clear_pedal_mode_state() -> impl IntoResponse {
+    match crate::modules::pedal_mode::clear_pedal_mode_state() {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: e }),
+        )
+            .into_response(),
+    }
+}
+
 async fn admin_clear_all_rate_limits(State(state): State<AppState>) -> impl IntoResponse {
     state.token_manager.clear_all_rate_limits();
     logger::log_info("[API] 已清除所有限流记录");
@@ -3097,22 +3165,7 @@ async fn admin_clear_signature_cache() -> impl IntoResponse {
 
 async fn admin_get_proxy_db_disk_size(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let res: Result<Result<u64, String>, tokio::task::JoinError> =
-        tokio::task::spawn_blocking(move || proxy_db::get_proxy_db_disk_bytes()).await;
-
-    match res {
-        Ok(Ok(bytes)) => Ok(Json(bytes)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    run_blocking_json(proxy_db::get_proxy_db_disk_bytes).await
 }
 
 async fn admin_get_proxy_log_detail(
@@ -3700,24 +3753,27 @@ where
     }
 }
 
+impl StatsPeriodQuery {
+    fn minute_window(&self) -> (i64, i64) {
+        (self.minutes.unwrap_or(60), self.step_minutes.unwrap_or(1))
+    }
+}
+
 async fn admin_get_token_stats_minute(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let minutes = p.minutes.unwrap_or(60);
-    let step_minutes = p.step_minutes.unwrap_or(1);
-    let start_ts = p.start_ts;
-    run_blocking_json(move || token_stats::get_minute_stats(minutes, step_minutes, start_ts)).await
+    let (minutes, step_minutes) = p.minute_window();
+    run_blocking_json(move || token_stats::get_minute_stats(minutes, step_minutes, p.start_ts))
+        .await
 }
 
 async fn admin_get_token_stats_model_trend_minute(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let minutes = p.minutes.unwrap_or(60);
-    let step_minutes = p.step_minutes.unwrap_or(1);
+    let (minutes, step_minutes) = p.minute_window();
     let view_mode = p.view_mode;
-    let start_ts = p.start_ts;
     run_blocking_json(move || {
-        token_stats::get_model_trend_minute(minutes, step_minutes, view_mode.as_deref(), start_ts)
+        token_stats::get_model_trend_minute(minutes, step_minutes, view_mode.as_deref(), p.start_ts)
     })
     .await
 }
@@ -3725,11 +3781,9 @@ async fn admin_get_token_stats_model_trend_minute(
 async fn admin_get_token_stats_account_trend_minute(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let minutes = p.minutes.unwrap_or(60);
-    let step_minutes = p.step_minutes.unwrap_or(1);
-    let start_ts = p.start_ts;
+    let (minutes, step_minutes) = p.minute_window();
     run_blocking_json(move || {
-        token_stats::get_account_trend_minute(minutes, step_minutes, start_ts)
+        token_stats::get_account_trend_minute(minutes, step_minutes, p.start_ts)
     })
     .await
 }
@@ -4722,6 +4776,18 @@ struct CustomDbRequest {
     path: String,
 }
 
+fn resolve_custom_db_path(raw: &str) -> Result<String, &'static str> {
+    if raw.contains("..") {
+        return Err("非法路径: 不允许目录遍历");
+    }
+    let canonical_path =
+        std::fs::canonicalize(raw).map_err(|_| "非法路径: 目标文件不存在或无法解析")?;
+    if !canonical_path.is_file() {
+        return Err("非法路径: 目标不是普通文件");
+    }
+    Ok(canonical_path.to_string_lossy().to_string())
+}
+
 async fn admin_import_custom_db(
     State(state): State<AppState>,
     peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
@@ -4729,17 +4795,28 @@ async fn admin_import_custom_db(
     Json(payload): Json<CustomDbRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     require_unproxied_loopback(peer, &headers)?;
-    // [SECURITY] 禁止目录遍历
-    if payload.path.contains("..") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "非法路径: 不允许目录遍历".to_string(),
-            }),
-        ));
-    }
+    // [SECURITY] 禁止目录遍历并规范化路径，确保目标为普通文件（放进 spawn_blocking 避免阻塞 Tokio 线程）
+    let raw_path = payload.path;
+    let path_str = tokio::task::spawn_blocking(move || resolve_custom_db_path(&raw_path))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("路径校验任务异常: {}", e),
+                }),
+            )
+        })?
+        .map_err(|msg| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: msg.to_string(),
+                }),
+            )
+        })?;
 
-    let account = migration::import_from_custom_db_path(payload.path)
+    let account = migration::import_from_custom_db_path(path_str)
         .await
         .map_err(|e| {
             (
@@ -4799,7 +4876,7 @@ async fn admin_sync_account_from_db(
     })?;
 
     if let Some(acc) = curr_account {
-        if acc.token.refresh_token == db_refresh_token {
+        if acc.token.matches_refresh_token(&db_refresh_token) {
             return Ok(Json(None));
         }
     }
@@ -7726,6 +7803,107 @@ pub(crate) mod admin_parity_tests {
                 .capture_health_logs
         );
     }
+
+    #[tokio::test]
+    async fn admin_refresh_all_quotas_enforces_refresh_lock_and_syncs_timer_and_pool() {
+        use axum::response::IntoResponse;
+
+        let guard = crate::modules::config::TestDataDirGuard::new("admin_refresh_all_lock");
+        let state = build_test_app_state(guard.dir.clone());
+
+        let accounts_dir = guard.dir.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let account_json = serde_json::json!({
+            "id": "acc-admin-refresh",
+            "email": "admin-refresh@example.com",
+            "token": {
+                "access_token": "atk-test",
+                "refresh_token": "rtk-test",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "disabled": false,
+            "proxy_disabled": false,
+            "created_at": now,
+            "last_used": now
+        });
+        std::fs::write(
+            accounts_dir.join("acc-admin-refresh.json"),
+            serde_json::to_string_pretty(&account_json).unwrap(),
+        )
+        .unwrap();
+        let seeded_index = serde_json::json!({
+            "version": "2.0",
+            "accounts": [{
+                "id": "acc-admin-refresh",
+                "email": "admin-refresh@example.com",
+                "disabled": false,
+                "proxy_disabled": false,
+                "created_at": now,
+                "last_used": now
+            }],
+            "current_account_id": "acc-admin-refresh"
+        });
+        std::fs::write(
+            guard.dir.join("accounts.json"),
+            serde_json::to_string_pretty(&seeded_index).unwrap(),
+        )
+        .unwrap();
+        state.token_manager.load_accounts().await.unwrap();
+        assert_eq!(state.token_manager.len(), 1);
+
+        // Clear accounts.json so refresh_all_quotas_logic stays offline while token_manager holds stale state.
+        std::fs::write(
+            guard.dir.join("accounts.json"),
+            r#"{"version":"2.0","accounts":[],"current_account_id":null}"#,
+        )
+        .unwrap();
+
+        let prior_ts = 1_700_000_000_i64;
+        crate::modules::auto_refresh::record_refresh_timestamp(prior_ts);
+
+        // 1. Reject concurrent invocation with 409 Conflict when another refresh holds the global lock.
+        let held = crate::modules::auto_refresh::try_acquire_refresh_lock()
+            .expect("refresh lock should be free");
+        let rejected =
+            match super::admin_refresh_all_quotas(axum::extract::State(state.clone())).await {
+                Ok(_) => panic!("admin_refresh_all_quotas must reject concurrent refresh"),
+                Err(err) => err,
+            };
+        assert_eq!(rejected.0, axum::http::StatusCode::CONFLICT);
+        assert!(
+            rejected.1 .0.error.contains("already in progress"),
+            "unexpected conflict error message: {}",
+            rejected.1 .0.error
+        );
+        assert_eq!(
+            crate::modules::auto_refresh::get_last_refresh_timestamp(),
+            prior_ts
+        );
+        assert_eq!(state.token_manager.len(), 1);
+        drop(held);
+
+        // 2. When unlocked, admin_refresh_all_quotas succeeds, updates refresh timestamp, reloads pool, and releases lock.
+        let response = super::admin_refresh_all_quotas(axum::extract::State(state.clone()))
+            .await
+            .expect("unlocked admin_refresh_all_quotas should succeed")
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(
+            !crate::modules::auto_refresh::is_refreshing(),
+            "refresh lock must be released after completion"
+        );
+        assert!(
+            crate::modules::auto_refresh::get_last_refresh_timestamp() > prior_ts,
+            "admin_refresh_all_quotas must update auto_refresh timestamp"
+        );
+        assert_eq!(
+            state.token_manager.len(),
+            0,
+            "admin_refresh_all_quotas must reload token_manager pool"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7786,5 +7964,33 @@ mod stats_query_deserialization_tests {
             dual.resolved_parts(),
             (Some("daily".to_string()), Some(1_700_000_300))
         );
+    }
+
+    #[test]
+    fn test_resolve_custom_db_path_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("state.vscdb");
+        let conn = rusqlite::Connection::open(&file_path).unwrap();
+        conn.execute("CREATE TABLE ItemTable (key TEXT, value TEXT)", [])
+            .unwrap();
+        drop(conn);
+
+        let resolved = resolve_custom_db_path(file_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::path::PathBuf::from(&resolved),
+            std::fs::canonicalize(&file_path).unwrap()
+        );
+        // Verify canonicalized path (including Windows verbatim \\?\ prefix) opens cleanly in SQLite.
+        let reopened = rusqlite::Connection::open(&resolved).unwrap();
+        let count: i64 = reopened
+            .query_row("SELECT COUNT(*) FROM ItemTable", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        assert!(resolve_custom_db_path(dir.path().to_str().unwrap()).is_err());
+        assert!(
+            resolve_custom_db_path(dir.path().join("missing.vscdb").to_str().unwrap()).is_err()
+        );
+        assert!(resolve_custom_db_path("../state.vscdb").is_err());
     }
 }

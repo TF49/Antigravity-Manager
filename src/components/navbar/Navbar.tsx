@@ -1,9 +1,16 @@
+import { useEffect, useState } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Announcements } from './Announcements';
 import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock, KeyRound } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
 import { isTauri, isMac } from '../../utils/env';
 import { cn } from '../../utils/cn';
+import {
+    getCurrentResolvedTheme,
+    RESOLVED_THEME_CHANGE_EVENT,
+    type ResolvedTheme,
+} from '../../utils/theme';
 import { NavLogo } from './NavLogo';
 import { NavMenu } from './NavMenu';
 import { NavSettings } from './NavSettings';
@@ -18,6 +25,26 @@ import type { NavItem } from './constants';
 function Navbar() {
     const { t } = useTranslation();
     const { config, updateLanguage, updateTheme } = useConfigStore();
+    const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
+        getCurrentResolvedTheme(config?.theme)
+    );
+
+    useEffect(() => {
+        setResolvedTheme(getCurrentResolvedTheme(config?.theme));
+    }, [config?.theme]);
+
+    useEffect(() => {
+        const handleResolvedThemeChange = (event: Event) => {
+            const detail = (event as CustomEvent<ResolvedTheme>).detail;
+            if (detail === 'light' || detail === 'dark') {
+                setResolvedTheme(detail);
+            }
+        };
+        window.addEventListener(RESOLVED_THEME_CHANGE_EVENT, handleResolvedThemeChange);
+        return () => {
+            window.removeEventListener(RESOLVED_THEME_CHANGE_EVENT, handleResolvedThemeChange);
+        };
+    }, []);
 
     // 创建导航项(包含翻译后的标签)
     const navItems: NavItem[] = [
@@ -36,11 +63,13 @@ function Navbar() {
     const toggleTheme = async () => {
         if (!config) return;
 
-        const newTheme = config.theme === 'light' ? 'dark' : 'light';
+        const newTheme: ResolvedTheme = resolvedTheme === 'light' ? 'dark' : 'light';
 
         const root = document.documentElement;
         root.classList.add('theme-switching');
         root.classList.toggle('dark', newTheme === 'dark');
+        root.setAttribute('data-theme', newTheme);
+        setResolvedTheme(newTheme);
         try {
             await updateTheme(newTheme);
         } finally {
@@ -67,12 +96,21 @@ function Navbar() {
                 showMacOverlayDragBar && 'pt-9'
             )}
         >
-            {/* macOS Overlay 标题栏专用窗口拖拽区域 */}
+            {/* macOS Overlay 标题栏专用窗口拖拽区域 - 置于 header 内 36px 顶栏留白带 */}
             {showMacOverlayDragBar && (
                 <div
-                    className="absolute top-9 left-0 right-0 h-16"
-                    style={{ zIndex: 5, backgroundColor: 'rgba(0,0,0,0.001)' }}
+                    className="absolute top-0 left-0 right-0 h-9"
+                    style={{
+                        zIndex: 10,
+                        backgroundColor: 'rgba(0,0,0,0.001)',
+                        cursor: 'default',
+                        userSelect: 'none',
+                        WebkitUserSelect: 'none'
+                    }}
                     data-tauri-drag-region
+                    onMouseDown={() => {
+                        getCurrentWindow().startDragging().catch(() => {});
+                    }}
                 />
             )}
 
@@ -93,7 +131,7 @@ function Navbar() {
                     <div className="flex items-center gap-2 shrink-0">
                         <Announcements />
                         <NavSettings
-                            theme={(config?.theme as 'light' | 'dark') || 'light'}
+                            theme={resolvedTheme}
                             currentLanguage={config?.language || 'en'}
                             onThemeToggle={toggleTheme}
                             onLanguageChange={handleLanguageChange}
