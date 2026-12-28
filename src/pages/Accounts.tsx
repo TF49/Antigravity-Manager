@@ -52,6 +52,7 @@ import {
 import { isAccountAbnormal } from "../utils/accountStatus";
 import {
   appendGroupToOrder,
+  areGroupOrdersEqual,
   buildAccountGroupOptions,
   loadCustomEmptyGroups,
   loadGroupOrder,
@@ -282,20 +283,25 @@ function Accounts() {
     }
   }, [sortByGroup]);
 
+  const hasConfig = config !== null;
+  const remoteGroupOrder = config?.account_group_order;
+
   useEffect(() => {
-    if (!config) return;
-    const remote = normalizeGroupOrder(config.account_group_order || []);
-    if (remote.length > 0 && !hasLocalGroupOrderEditRef.current) {
-      setGroupOrder(remote);
-      saveGroupOrder(remote);
-    } else if (remote.length === 0 && groupOrder.length > 0 && !hasLocalGroupOrderEditRef.current) {
+    if (!hasConfig || hasLocalGroupOrderEditRef.current) return;
+    const remote = normalizeGroupOrder(remoteGroupOrder || []);
+    if (remote.length > 0) {
+      if (!areGroupOrdersEqual(groupOrder, remote)) {
+        setGroupOrder(remote);
+        saveGroupOrder(remote);
+      }
+    } else if (groupOrder.length > 0) {
       hasLocalGroupOrderEditRef.current = true;
       void updateConfig((prev) => ({
         ...prev,
         account_group_order: groupOrder,
       })).catch(() => {});
     }
-  }, [config, groupOrder, updateConfig]);
+  }, [hasConfig, remoteGroupOrder, groupOrder, updateConfig]);
 
   const groupOptions = useMemo(
     () => buildAccountGroupOptions(accounts, customEmptyGroups, groupOrder),

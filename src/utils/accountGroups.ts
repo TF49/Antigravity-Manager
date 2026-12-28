@@ -61,6 +61,14 @@ export function normalizeGroupOrder(order: unknown): string[] {
     return normalizeGroupNameList(order);
 }
 
+export function areGroupOrdersEqual(left: string[], right: string[]): boolean {
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+        if (left[i] !== right[i]) return false;
+    }
+    return true;
+}
+
 export function loadGroupOrder(): string[] {
     return loadStoredGroupList(GROUP_ORDER_STORAGE_KEY);
 }

@@ -4,6 +4,7 @@
  */
 import {
     appendGroupToOrder,
+    areGroupOrdersEqual,
     buildAccountGroupOptions,
     findDuplicateGroupName,
     moveGroupInOrder,
@@ -129,6 +130,14 @@ test('supports append, rename, remove, move, and drag reorder on group order lis
 
     order = removeGroupInOrder(order, 'backup');
     assertDeepEqual(order, ['Test', 'Core', 'Extra']);
+});
+
+test('compares group order lists by value instead of array reference', () => {
+    assertEqual(areGroupOrdersEqual([], []), true);
+    assertEqual(areGroupOrdersEqual(['自用'], ['自用']), true);
+    assertEqual(areGroupOrdersEqual(['自用', '工作'], ['工作', '自用']), false);
+    assertEqual(areGroupOrdersEqual(['自用'], ['自用', '工作']), false);
+    assertEqual(areGroupOrdersEqual(['Work'], ['work']), false);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
