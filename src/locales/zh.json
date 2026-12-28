@@ -819,6 +819,10 @@
             "update_check_interval": "检查间隔(小时)",
             "update_check_interval_desc": "设置自动检查更新的时间间隔(1-168 小时)",
             "update_check_interval_saved": "已保存检查间隔设置",
+            "confirm_before_update": "更新前先确认",
+            "confirm_before_update_desc": "发现新版本时仅提示通知，不自动下载或覆盖安装，方便保留本地定制改动",
+            "confirm_before_update_enabled": "已启用更新前确认",
+            "confirm_before_update_disabled": "已关闭更新前确认（检测到新版本将自动下载）",
             "lightweight_mode": "轻量模式 (释放内存)",
             "lightweight_mode_desc": "退出或最小化到托盘时销毁前端渲染进程，常驻内存可降至 ~35MB。重新打开主窗口时需要数毫秒重建。",
             "lightweight_mode_enabled": "已启用轻量模式",
@@ -2501,7 +2505,10 @@
         },
         "restart_prompt": "更新已准备就绪，重启应用后即可完成升级。",
         "btn_restart": "立即重启",
-        "btn_later": "稍后"
+        "btn_later": "稍后",
+        "confirm_desc": "检测到新版本，自动下载已暂停。确认后才会下载安装，以免覆盖本地定制改动。",
+        "btn_view_release": "查看发布页",
+        "btn_download_anyway": "仍要下载并自动更新"
     },
     "login": {
         "title": "安全访问控制",

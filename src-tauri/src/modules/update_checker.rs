@@ -4,13 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const GITHUB_API_URL: &str =
-    "https://api.github.com/repos/TF49/Antigravity-Manager/releases/latest";
+    "https://api.github.com/repos/lbjlaq/Antigravity-Manager/releases/latest";
 const GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/TF49/Antigravity-Manager/releases?per_page=15";
+    "https://api.github.com/repos/lbjlaq/Antigravity-Manager/releases?per_page=15";
 const GITHUB_RAW_URL: &str =
-    "https://raw.githubusercontent.com/TF49/Antigravity-Manager/main/package.json";
+    "https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/package.json";
 const JSDELIVR_URL: &str =
-    "https://cdn.jsdelivr.net/gh/TF49/Antigravity-Manager@main/package.json";
+    "https://cdn.jsdelivr.net/gh/lbjlaq/Antigravity-Manager@main/package.json";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_CHECK_INTERVAL_HOURS: u64 = 24;
 
@@ -57,10 +57,16 @@ pub struct UpdateSettings {
     pub check_interval_hours: u64,
     #[serde(default)]
     pub update_channel: UpdateChannel,
+    #[serde(default = "default_confirm_before_update")]
+    pub confirm_before_update: bool,
 }
 
 fn default_check_interval() -> u64 {
     DEFAULT_CHECK_INTERVAL_HOURS
+}
+
+fn default_confirm_before_update() -> bool {
+    true
 }
 
 impl Default for UpdateSettings {
@@ -70,6 +76,7 @@ impl Default for UpdateSettings {
             last_check_time: 0,
             check_interval_hours: DEFAULT_CHECK_INTERVAL_HOURS,
             update_channel: UpdateChannel::default(),
+            confirm_before_update: default_confirm_before_update(),
         }
     }
 }
@@ -89,6 +96,7 @@ pub struct UpdateSettingsPatch {
     pub last_check_time: Option<u64>,
     pub check_interval_hours: Option<u64>,
     pub update_channel: Option<UpdateChannel>,
+    pub confirm_before_update: Option<bool>,
 }
 
 impl UpdateSettingsPatch {
@@ -98,6 +106,7 @@ impl UpdateSettingsPatch {
             && self.last_check_time.is_none()
             && self.check_interval_hours.is_none()
             && self.update_channel.is_none()
+            && self.confirm_before_update.is_none()
     }
 }
 
@@ -115,6 +124,9 @@ impl UpdateSettings {
         }
         if let Some(update_channel) = patch.update_channel {
             self.update_channel = update_channel;
+        }
+        if let Some(confirm_before_update) = patch.confirm_before_update {
+            self.confirm_before_update = confirm_before_update;
         }
     }
 }
@@ -140,9 +152,9 @@ struct GitHubReleaseAsset {
 }
 
 pub const STABLE_UPDATER_JSON_URL: &str =
-    "https://github.com/TF49/Antigravity-Manager/releases/latest/download/updater.json";
+    "https://github.com/lbjlaq/Antigravity-Manager/releases/latest/download/updater.json";
 pub const PREVIEW_UPDATER_JSON_URL: &str =
-    "https://github.com/TF49/Antigravity-Manager/releases/download/preview/updater.json";
+    "https://github.com/lbjlaq/Antigravity-Manager/releases/download/preview/updater.json";
 
 pub fn get_upstream_proxy_url() -> Option<String> {
     if let Ok(config) = crate::modules::config::load_app_config() {
@@ -342,7 +354,7 @@ async fn check_updater_json_channel(channel: UpdateChannel) -> Result<UpdateInfo
     }
 
     let download_url = format!(
-        "https://github.com/TF49/Antigravity-Manager/releases/tag/v{}",
+        "https://github.com/lbjlaq/Antigravity-Manager/releases/tag/v{}",
         latest_version
     );
 
@@ -590,7 +602,7 @@ async fn check_static_url(url: &str, source_name: &str) -> Result<UpdateInfo, St
     }
 
     // fallback sources generally don't provide release notes or download specific URL, construct generic
-    let download_url = "https://github.com/TF49/Antigravity-Manager/releases/latest".to_string();
+    let download_url = "https://github.com/lbjlaq/Antigravity-Manager/releases/latest".to_string();
     let release_notes = format!(
         "New version detected via {}. Please check release page for details.",
         source_name
@@ -1047,6 +1059,7 @@ mod tests {
             last_check_time: 1_700_000_000,
             check_interval_hours: 6,
             update_channel: UpdateChannel::Beta,
+            confirm_before_update: true,
         };
 
         settings.apply_patch(UpdateSettingsPatch {
@@ -1058,6 +1071,27 @@ mod tests {
         assert_eq!(settings.last_check_time, 1_700_000_000);
         assert_eq!(settings.check_interval_hours, 6);
         assert_eq!(settings.update_channel, UpdateChannel::Beta);
+        assert!(settings.confirm_before_update);
+
+        settings.apply_patch(UpdateSettingsPatch {
+            confirm_before_update: Some(false),
+            ..Default::default()
+        });
+        assert!(!settings.confirm_before_update);
+        assert_eq!(settings.update_channel, UpdateChannel::Beta);
+    }
+
+    #[test]
+    fn test_update_settings_confirm_before_update_defaults_true() {
+        let deserialized: UpdateSettings = serde_json::from_value(serde_json::json!({
+            "auto_check": true,
+            "last_check_time": 0,
+            "check_interval_hours": 24,
+            "update_channel": "beta"
+        }))
+        .expect("legacy update_settings.json without confirm_before_update should deserialize");
+        assert!(deserialized.confirm_before_update);
+        assert!(UpdateSettings::default().confirm_before_update);
     }
 
     #[test]

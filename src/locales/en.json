@@ -817,6 +817,10 @@
             "update_check_interval": "Check Interval (hours)",
             "update_check_interval_desc": "Set auto-check interval (1-168 hours)",
             "update_check_interval_saved": "Check interval settings saved",
+            "confirm_before_update": "Confirm before updating",
+            "confirm_before_update_desc": "Notify when a new version is found without auto-downloading or overwriting local customizations",
+            "confirm_before_update_enabled": "Update confirmation enabled",
+            "confirm_before_update_disabled": "Update confirmation disabled (new versions will download automatically)",
             "lightweight_mode": "Lightweight Mode (Release RAM)",
             "lightweight_mode_desc": "Destroy the webview renderer process when minimized or closed to tray. Reduces memory to ~35MB, with a slight delay when reopening the window.",
             "lightweight_mode_enabled": "Lightweight mode enabled",
@@ -2496,6 +2500,9 @@
         "restart_prompt": "Update is ready. Restart the app to apply changes.",
         "btn_restart": "Restart Now",
         "btn_later": "Later",
+        "confirm_desc": "A new version is available. Automatic download is paused so local customizations won't be overwritten without your confirmation.",
+        "btn_view_release": "View Release",
+        "btn_download_anyway": "Download and update anyway",
         "toast": {
             "not_ready": "Update artifacts are not ready yet. Will retry later.",
             "failed": "Auto-update failed"

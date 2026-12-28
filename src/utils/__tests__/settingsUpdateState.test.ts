@@ -11,6 +11,7 @@ import {
     shouldShowQuietAutostart,
     shouldFallbackToDefaultPluginUpdater,
     isNativeUpdateVersionAllowedForChannel,
+    shouldPromptBeforeAutoDownload,
 } from '../settingsUpdateState';
 
 let passed = 0;
@@ -171,6 +172,19 @@ await test('isNativeUpdateVersionAllowedForChannel rejects prereleases on stable
     assertEqual(isNativeUpdateVersionAllowedForChannel('5.0.6-beta.8', 'beta'), true, 'beta on beta');
     assertEqual(isNativeUpdateVersionAllowedForChannel('5.0.7', 'beta'), true, 'stable on beta');
     assertEqual(isNativeUpdateVersionAllowedForChannel('   ', 'beta'), false, 'empty version');
+});
+
+await test('confirm_before_update defaults to true and gates auto-download', () => {
+    assertEqual(resolveInitialUpdateSettings({}, '5.0.8').confirm_before_update, true, 'default true');
+    assertEqual(
+        resolveInitialUpdateSettings({ confirm_before_update: false }, '5.0.8').confirm_before_update,
+        false,
+        'explicit false'
+    );
+    assertEqual(shouldPromptBeforeAutoDownload(false, true), true, 'auto check + confirm ON');
+    assertEqual(shouldPromptBeforeAutoDownload(false, undefined), true, 'auto check + default');
+    assertEqual(shouldPromptBeforeAutoDownload(false, false), false, 'auto check + confirm OFF');
+    assertEqual(shouldPromptBeforeAutoDownload(true, true), false, 'manual confirmed trigger skips extra prompt');
 });
 
 console.log(`\nSettings update state tests: ${passed} passed, ${failed} failed`);

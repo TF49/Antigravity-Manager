@@ -348,7 +348,7 @@ function Settings() {
             .catch(err => console.error('Failed to get data dir:', err));
 
         // 加载更新设置
-        invoke<{ auto_check: boolean; last_check_time: number; check_interval_hours: number; update_channel?: 'stable' | 'beta' }>('get_update_settings')
+        invoke<{ auto_check: boolean; last_check_time: number; check_interval_hours: number; update_channel?: 'stable' | 'beta'; confirm_before_update?: boolean }>('get_update_settings')
             .then(settings => {
                 const resolved = resolveInitialUpdateSettings(settings, appVersionRef.current);
                 setUpdateSettings(resolved);
@@ -1091,36 +1091,82 @@ function Settings() {
 
                                 {/* 检查间隔 */}
                                 {updateSettings.auto_check && (
-                                    <div className="ml-4">
-                                        <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-2">{t('settings.general.update_check_interval')}</label>
-                                        <input
-                                            type="number"
-                                            className="w-32 px-4 py-4 border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900 dark:text-base-content bg-gray-50 dark:bg-base-200"
-                                            min="1"
-                                            max="168"
-                                            value={updateIntervalDraft}
-                                            onChange={(e) => setUpdateIntervalDraft(e.target.value)}
-                                            onBlur={async () => {
-                                                const clamped = clampUpdateCheckInterval(
-                                                    updateIntervalDraft,
-                                                    updateSettings.check_interval_hours
-                                                );
-                                                setUpdateIntervalDraft(String(clamped));
-                                                try {
-                                                    await invoke('save_update_settings', {
-                                                        settings: {
-                                                            auto_check: updateSettings.auto_check,
-                                                            check_interval_hours: clamped
+                                    <div className="ml-4 pl-3 border-l-2 border-gray-200 dark:border-base-300 space-y-3">
+                                        <div>
+                                            <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-2">{t('settings.general.update_check_interval')}</label>
+                                            <input
+                                                type="number"
+                                                className="w-32 px-4 py-4 border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900 dark:text-base-content bg-gray-50 dark:bg-base-200"
+                                                min="1"
+                                                max="168"
+                                                value={updateIntervalDraft}
+                                                onChange={(e) => setUpdateIntervalDraft(e.target.value)}
+                                                onBlur={async () => {
+                                                    const clamped = clampUpdateCheckInterval(
+                                                        updateIntervalDraft,
+                                                        updateSettings.check_interval_hours
+                                                    );
+                                                    setUpdateIntervalDraft(String(clamped));
+                                                    try {
+                                                        await invoke('save_update_settings', {
+                                                            settings: {
+                                                                auto_check: updateSettings.auto_check,
+                                                                check_interval_hours: clamped
+                                                            }
+                                                        });
+                                                        setUpdateSettings(prev => ({ ...prev, check_interval_hours: clamped }));
+                                                        showToast(t('settings.general.update_check_interval_saved'), 'success');
+                                                    } catch (error) {
+                                                        showToast(`${t('common.error')}: ${error}`, 'error');
+                                                    }
+                                                }}
+                                            />
+                                            <p className="text-sm text-gray-500 dark:text-gray-400 mt-2">{t('settings.general.update_check_interval_desc')}</p>
+                                        </div>
+
+                                        {/* 更新前先确认 */}
+                                        <div className="flex items-center justify-between gap-4 p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
+                                            <div>
+                                                <label
+                                                    htmlFor="settings-general-confirm-before-update"
+                                                    className="font-medium text-gray-900 dark:text-base-content cursor-pointer"
+                                                >
+                                                    {t('settings.general.confirm_before_update')}
+                                                </label>
+                                                <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">{t('settings.general.confirm_before_update_desc')}</p>
+                                            </div>
+                                            <label className="relative inline-flex items-center shrink-0 cursor-pointer">
+                                                <input
+                                                    id="settings-general-confirm-before-update"
+                                                    type="checkbox"
+                                                    className="sr-only peer"
+                                                    checked={updateSettings.confirm_before_update}
+                                                    onChange={async (e) => {
+                                                        const enabled = e.target.checked;
+                                                        try {
+                                                            await invoke('save_update_settings', {
+                                                                settings: {
+                                                                    confirm_before_update: enabled,
+                                                                }
+                                                            });
+                                                            setUpdateSettings(prev => ({
+                                                                ...prev,
+                                                                confirm_before_update: enabled,
+                                                            }));
+                                                            showToast(
+                                                                enabled
+                                                                    ? t('settings.general.confirm_before_update_enabled')
+                                                                    : t('settings.general.confirm_before_update_disabled'),
+                                                                'success'
+                                                            );
+                                                        } catch (error) {
+                                                            showToast(`${t('common.error')}: ${error}`, 'error');
                                                         }
-                                                    });
-                                                    setUpdateSettings(prev => ({ ...prev, check_interval_hours: clamped }));
-                                                    showToast(t('settings.general.update_check_interval_saved'), 'success');
-                                                } catch (error) {
-                                                    showToast(`${t('common.error')}: ${error}`, 'error');
-                                                }
-                                            }}
-                                        />
-                                        <p className="text-sm text-gray-500 dark:text-gray-400 mt-2">{t('settings.general.update_check_interval_desc')}</p>
+                                                    }}
+                                                />
+                                                <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
+                                            </label>
+                                        </div>
                                     </div>
                                 )}
 

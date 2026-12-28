@@ -8,6 +8,7 @@ import { isTauri } from '../utils/env';
 import {
   isNativeUpdateVersionAllowedForChannel,
   shouldFallbackToDefaultPluginUpdater,
+  shouldPromptBeforeAutoDownload,
 } from '../utils/settingsUpdateState';
 import { showToast } from './common/ToastContainer';
 
@@ -22,7 +23,7 @@ interface UpdateInfo {
   updater_json_url?: string;
 }
 
-type UpdateState = 'checking' | 'downloading' | 'ready' | 'error' | 'none' | 'manual' | 'brew' | 'brew_upgrading' | 'brew_done';
+type UpdateState = 'checking' | 'confirm' | 'downloading' | 'ready' | 'error' | 'none' | 'manual' | 'brew' | 'brew_upgrading' | 'brew_done';
 
 interface UpdateNotificationProps {
   onClose: () => void;
@@ -108,6 +109,18 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
         const isBrewInstalled = await invoke<boolean>('check_homebrew_installation').catch(() => false);
         if (isBrewInstalled) {
           setUpdateState('brew');
+          setTimeout(() => setIsVisible(true), 100);
+          return;
+        }
+      }
+
+      // Pause automatic background downloads when confirm_before_update is enabled (default: true).
+      // Fail closed to confirming so customized local builds are never silently overwritten.
+      if (!isManual) {
+        const settings = await invoke<{ confirm_before_update?: boolean }>('get_update_settings').catch(() => null);
+        const confirmBeforeUpdate = settings?.confirm_before_update ?? true;
+        if (shouldPromptBeforeAutoDownload(isManual, confirmBeforeUpdate)) {
+          setUpdateState('confirm');
           setTimeout(() => setIsVisible(true), 100);
           return;
         }
@@ -237,6 +250,16 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
     }
   };
 
+  const openDownloadUrl = async (url: string) => {
+    try {
+      const { openUrl } = await import('@tauri-apps/plugin-opener');
+      await openUrl(url);
+    } catch (e) {
+      console.error('Failed to open download url:', e);
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
+
   const handleClose = () => {
     setIsClosing(true);
     setIsVisible(false);
@@ -299,7 +322,7 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
               </div>
             </div>
 
-            {(updateState === 'error' || updateState === 'ready' || updateState === 'manual' || updateState === 'brew' || updateState === 'brew_done') && (
+            {(updateState === 'confirm' || updateState === 'error' || updateState === 'ready' || updateState === 'manual' || updateState === 'brew' || updateState === 'brew_done') && (
               <button
                 onClick={handleClose}
                 className="
@@ -318,6 +341,7 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
           {/* Status message */}
           <div className="mb-4">
             <p className="text-sm text-gray-600 dark:text-gray-300 leading-relaxed">
+              {updateState === 'confirm' && t('update_notification.confirm_desc')}
               {updateState === 'downloading' && t('update_notification.downloading')}
               {updateState === 'ready' && t('update_notification.restart_prompt')}
               {updateState === 'brew' && t('settings.about.brew_confirm_desc')}
@@ -330,12 +354,75 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
                   : 'We detected that you are not running the AppImage version. Auto-updates are only supported for AppImage. Please download the update manually.'
               )}
             </p>
+            {updateState === 'confirm' && updateInfo && (
+              <div className="mt-2 px-2.5 py-2 rounded-lg bg-black/5 dark:bg-white/10 font-mono text-[11px] text-gray-700 dark:text-gray-200 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-gray-500 dark:text-gray-400">v{updateInfo.current_version}</span>
+                  <span className="text-gray-400">→</span>
+                  <span className="font-semibold text-emerald-600 dark:text-emerald-400">v{updateInfo.latest_version}</span>
+                </div>
+                {updateInfo.source && (
+                  <div className="text-[10px] text-gray-500 dark:text-gray-400 text-right">
+                    via {updateInfo.source}
+                  </div>
+                )}
+              </div>
+            )}
             {updateState === 'brew' && (
               <code className="block mt-2 px-2.5 py-1.5 rounded-lg bg-black/5 dark:bg-white/10 font-mono text-[11px] text-gray-700 dark:text-gray-200 break-all">
                 brew upgrade --cask antigravity-tools
               </code>
             )}
           </div>
+
+          {/* Pre-download confirmation prompt */}
+          {updateState === 'confirm' && updateInfo && (
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <button
+                  onClick={() => {
+                    if (updateInfo.download_url) {
+                      void openDownloadUrl(updateInfo.download_url);
+                    }
+                  }}
+                  className="
+                    flex-1
+                    bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-500 hover:to-purple-500
+                    text-white font-medium
+                    py-2.5 px-4 rounded-xl
+                    shadow-lg shadow-blue-500/25
+                    transition-all duration-300
+                    flex items-center justify-center gap-2
+                    active:scale-[0.98]
+                  "
+                >
+                  <span>{t('update_notification.btn_view_release')}</span>
+                </button>
+                <button
+                  onClick={handleClose}
+                  className="
+                    px-3 py-2.5 rounded-xl
+                    text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200
+                    hover:bg-black/5 dark:hover:bg-white/10
+                    transition-all duration-200
+                    text-sm font-medium
+                  "
+                >
+                  {t('update_notification.btn_later')}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  downloadStarted.current = false;
+                  void startNativeDownload(updateInfo);
+                }}
+                className="w-full text-center text-[11px] text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+              >
+                {t('update_notification.btn_download_anyway')}
+              </button>
+            </div>
+          )}
 
           {/* Progress bar during download */}
           {updateState === 'downloading' && (

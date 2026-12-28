@@ -3926,7 +3926,8 @@ async fn admin_save_update_settings(
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
                 error: "Empty update settings patch: expected at least one of \
-                        auto_check, last_check_time, check_interval_hours, update_channel"
+                        auto_check, last_check_time, check_interval_hours, update_channel, \
+                        confirm_before_update"
                     .to_string(),
             }),
         ));

@@ -4,6 +4,7 @@ export interface UpdateSettingsState {
     auto_check: boolean;
     check_interval_hours: number;
     update_channel: 'stable' | 'beta';
+    confirm_before_update: boolean;
 }
 
 const MIN_UPDATE_INTERVAL_HOURS = 1;
@@ -44,6 +45,7 @@ export function resolveInitialUpdateSettings(
         auto_check: boolean;
         check_interval_hours: number;
         update_channel?: 'stable' | 'beta';
+        confirm_before_update?: boolean;
     }>,
     appVersion: string
 ): UpdateSettingsState {
@@ -58,7 +60,19 @@ export function resolveInitialUpdateSettings(
         auto_check: remote.auto_check ?? true,
         check_interval_hours: clampUpdateCheckInterval(remote.check_interval_hours, DEFAULT_UPDATE_INTERVAL_HOURS),
         update_channel: channel,
+        confirm_before_update: remote.confirm_before_update ?? true,
     };
+}
+
+/**
+ * Pause automatic background downloads until the user explicitly confirms.
+ * Manual triggers initiated from Settings already pass through the confirmation dialog.
+ */
+export function shouldPromptBeforeAutoDownload(
+    isManual: boolean,
+    confirmBeforeUpdate = true
+): boolean {
+    return !isManual && confirmBeforeUpdate;
 }
 
 /**
