@@ -167,12 +167,17 @@ pub fn resolve_auto_refresh_action(
     }
 }
 
+/// 全局配额刷新并发冲突时的统一错误文案（桌面端 Command 与 Web/Headless API 共用）
+pub const QUOTA_REFRESH_IN_PROGRESS_ERROR: &str =
+    "A quota refresh task is already in progress, please wait.";
+
 /// RAII 刷新并发互斥守卫：保证在任务成功、失败或异常 Panic 栈展开时均能安全释放锁
 pub struct RefreshLockGuard;
 
 impl Drop for RefreshLockGuard {
     fn drop(&mut self) {
         IS_REFRESHING.store(false, Ordering::SeqCst);
+        crate::modules::log_bridge::emit_quota_refresh_status(false);
     }
 }
 
@@ -182,6 +187,7 @@ pub fn try_acquire_refresh_lock() -> Option<RefreshLockGuard> {
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
     {
+        crate::modules::log_bridge::emit_quota_refresh_status(true);
         Some(RefreshLockGuard)
     } else {
         None

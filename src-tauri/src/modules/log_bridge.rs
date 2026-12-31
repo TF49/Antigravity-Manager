@@ -94,6 +94,17 @@ pub fn emit_accounts_refreshed() {
     }
 }
 
+/// Emit quota_refresh://status event to notify the frontend when a global quota refresh starts or finishes.
+pub fn emit_quota_refresh_status(refreshing: bool) {
+    if let Some(handle) = APP_HANDLE.get() {
+        let _ = handle.emit("quota_refresh://status", refreshing);
+        tracing::debug!(
+            "[LogBridge] Emitted quota_refresh://status ({}) event to frontend",
+            refreshing
+        );
+    }
+}
+
 /// Visitor to extract fields from tracing events
 struct FieldVisitor {
     message: Option<String>,

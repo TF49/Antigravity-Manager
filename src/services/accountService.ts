@@ -117,6 +117,23 @@ export interface RefreshStats {
     details: string[];
 }
 
+export const QUOTA_REFRESH_IN_PROGRESS_MARKER = 'already in progress';
+
+export function isQuotaRefreshConflictError(error: unknown): boolean {
+    const message = typeof error === 'string'
+        ? error
+        : error instanceof Error
+            ? error.message
+            : String(error ?? '');
+    return message.toLowerCase().includes(QUOTA_REFRESH_IN_PROGRESS_MARKER);
+}
+
+export async function isQuotaRefreshing(): Promise<boolean> {
+    const result = await invoke<boolean | { refreshing?: boolean }>('is_quota_refreshing');
+    if (typeof result === 'boolean') return result;
+    return Boolean(result?.refreshing);
+}
+
 export async function refreshAllQuotas(): Promise<RefreshStats> {
     return await invoke('refresh_all_quotas');
 }

@@ -37,7 +37,7 @@ import AccountErrorDialog from "../components/accounts/AccountErrorDialog";
 import AccountGroupEditorModal from "../components/accounts/AccountGroupEditorModal";
 import AccountGroupManagerModal from "../components/accounts/AccountGroupManagerModal";
 import { showToast } from "../components/common/ToastContainer";
-import { exportAccounts } from "../services/accountService";
+import { exportAccounts, isQuotaRefreshConflictError } from "../services/accountService";
 import { copyToClipboard } from "../utils/clipboard";
 import { useAccountStore } from "../stores/useAccountStore";
 import { useConfigStore } from "../stores/useConfigStore";
@@ -87,6 +87,7 @@ function Accounts() {
     accounts,
     currentAccount,
     activeClients,
+    isQuotaRefreshing,
     fetchAccounts,
     fetchCurrentAccount,
     fetchActiveClients,
@@ -993,16 +994,33 @@ function Accounts() {
 
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isRefreshConfirmOpen, setIsRefreshConfirmOpen] = useState(false);
+  const isRefreshButtonBusy = selectedIds.size > 0
+    ? isRefreshing
+    : isRefreshing || isQuotaRefreshing;
 
   const handleRefreshClick = () => {
+    if (selectedIds.size === 0 && isQuotaRefreshing) {
+      showToast(
+        t("accounts.refresh_already_in_progress", "后台正在刷新配额，请稍候"),
+        "warning",
+      );
+      return;
+    }
     setIsRefreshConfirmOpen(true);
   };
 
   const executeRefresh = async () => {
     setIsRefreshConfirmOpen(false);
+    const isBatch = selectedIds.size > 0;
+    if (!isBatch && isQuotaRefreshing) {
+      showToast(
+        t("accounts.refresh_already_in_progress", "后台正在刷新配额，请稍候"),
+        "warning",
+      );
+      return;
+    }
     setIsRefreshing(true);
     try {
-      const isBatch = selectedIds.size > 0;
       let successCount = 0;
       let failedCount = 0;
       const details: string[] = [];
@@ -1054,7 +1072,14 @@ function Accounts() {
         }
       }
     } catch (error) {
-      showToast(`${t("common.error")}: ${error}`, "error");
+      if (isQuotaRefreshConflictError(error)) {
+        showToast(
+          t("accounts.refresh_already_in_progress", "后台正在刷新配额，请稍候"),
+          "warning",
+        );
+      } else {
+        showToast(`${t("common.error")}: ${error}`, "error");
+      }
     } finally {
       setIsRefreshing(false);
       setRefreshingIds(new Set());
@@ -1804,7 +1829,7 @@ function Accounts() {
 
           <RefreshMenuControl
             onRefresh={handleRefreshClick}
-            isRefreshing={isRefreshing}
+            isRefreshing={isRefreshButtonBusy}
             selectedCount={selectedIds.size}
           />
 

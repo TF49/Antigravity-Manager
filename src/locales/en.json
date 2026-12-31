@@ -401,6 +401,7 @@
         "startup_refresh_off": "Off",
         "startup_refresh_tooltip": "Asynchronously refresh all quotas once after accounts finish loading (sliding window: up to 5 concurrent, configurable slot handoff delay).",
         "refresh_selected": "Refresh ({{count}})",
+        "refresh_already_in_progress": "Quota refresh is already running in the background, please wait.",
         "export_selected": "Export ({{count}})",
         "import_json": "Import",
         "import_success": "Successfully imported {{count}} accounts",

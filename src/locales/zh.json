@@ -401,6 +401,7 @@
         "startup_refresh_off": "关",
         "startup_refresh_tooltip": "账号加载完成后异步刷新一次全部配额（滑动窗口：最多 5 个账号并发，按配置延迟让位）",
         "refresh_selected": "刷新 ({{count}})",
+        "refresh_already_in_progress": "后台正在刷新配额，请稍候",
         "export_selected": "导出 ({{count}})",
         "import_json": "导入",
         "import_success": "成功导入 {{count}} 个账号",

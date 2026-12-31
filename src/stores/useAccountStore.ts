@@ -12,6 +12,7 @@ interface AccountState {
     accounts: Account[];
     currentAccount: Account | null;
     activeClients: ActiveClientsStatus;
+    isQuotaRefreshing: boolean;
     loading: boolean;
     error: string | null;
 
@@ -19,6 +20,8 @@ interface AccountState {
     fetchAccounts: (silent?: boolean) => Promise<void>;
     fetchCurrentAccount: () => Promise<void>;
     fetchActiveClients: () => Promise<void>;
+    setQuotaRefreshing: (refreshing: boolean) => void;
+    syncQuotaRefreshingState: () => Promise<boolean>;
     addAccount: (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<Account>;
     deleteAccount: (accountId: string) => Promise<void>;
     deleteAccounts: (accountIds: string[]) => Promise<void>;
@@ -118,8 +121,23 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     accounts: getInitialAccounts(),
     currentAccount: getInitialCurrentAccount(),
     activeClients: getInitialActiveClients(),
+    isQuotaRefreshing: false,
     loading: false,
     error: null,
+
+    setQuotaRefreshing: (refreshing: boolean) => {
+        set({ isQuotaRefreshing: refreshing });
+    },
+
+    syncQuotaRefreshingState: async () => {
+        try {
+            const refreshing = await accountService.isQuotaRefreshing();
+            set({ isQuotaRefreshing: refreshing });
+            return refreshing;
+        } catch {
+            return get().isQuotaRefreshing;
+        }
+    },
 
     fetchAccounts: async (silent = false) => {
         if (!silent) {
@@ -250,14 +268,20 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     },
 
     refreshAllQuotas: async () => {
-        set({ loading: true, error: null });
+        set({ loading: true, error: null, isQuotaRefreshing: true });
         try {
             const stats = await accountService.refreshAllQuotas();
             await get().fetchAccounts();
-            set({ loading: false });
+            set({ loading: false, isQuotaRefreshing: false });
             return stats;
         } catch (error) {
-            set({ error: String(error), loading: false });
+            // 并发冲突说明后台刷新任务仍在运行中，不要误将全局刷新状态清零
+            const conflict = accountService.isQuotaRefreshConflictError(error);
+            set({
+                error: conflict ? null : String(error),
+                loading: false,
+                isQuotaRefreshing: conflict ? true : false,
+            });
             throw error;
         }
     },

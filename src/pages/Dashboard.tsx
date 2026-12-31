@@ -24,6 +24,7 @@ import BestAccounts from '../components/dashboard/BestAccounts';
 import { extractGroupQuotaPercentage, findImageQuotaModel, findQuotaModel } from '../config/modelConfig';
 import CurrentAccount from '../components/dashboard/CurrentAccount';
 import { useAccountStore } from '../stores/useAccountStore';
+import { isQuotaRefreshConflictError } from '../services/accountService';
 import { useConfigStore } from '../stores/useConfigStore';
 import { Account, getAccountTier } from '../types/account';
 import { isAccountRestricted } from '../utils/accountStatus';
@@ -44,6 +45,7 @@ function Dashboard() {
         accounts,
         currentAccount,
         activeClients,
+        isQuotaRefreshing,
         fetchAccounts,
         fetchCurrentAccount,
         fetchActiveClients,
@@ -55,6 +57,7 @@ function Dashboard() {
             accounts: state.accounts,
             currentAccount: state.currentAccount,
             activeClients: state.activeClients,
+            isQuotaRefreshing: state.isQuotaRefreshing,
             fetchAccounts: state.fetchAccounts,
             fetchCurrentAccount: state.fetchCurrentAccount,
             fetchActiveClients: state.fetchActiveClients,
@@ -426,8 +429,14 @@ function Dashboard() {
         return extractAccountDisplayName(activeAccount);
     }, [selectedClient, accounts, activeClients, currentAccount]);
 
+    const isGlobalRefreshing = isRefreshing || isQuotaRefreshing;
+
     const handleRefreshPool = async () => {
         if (accounts.length === 0) return;
+        if (isGlobalRefreshing) {
+            showToast(t('accounts.refresh_already_in_progress', '后台正在刷新配额，请稍候'), 'warning');
+            return;
+        }
 
         setIsRefreshing(true);
         try {
@@ -435,8 +444,12 @@ function Dashboard() {
             await fetchCurrentAccount();
             showToast(t('dashboard.toast.refresh_success'), 'success');
         } catch (error) {
-            console.error('[Dashboard] Refresh failed:', error);
-            showToast(`${t('dashboard.toast.refresh_error')}: ${error}`, 'error');
+            if (isQuotaRefreshConflictError(error)) {
+                showToast(t('accounts.refresh_already_in_progress', '后台正在刷新配额，请稍候'), 'warning');
+            } else {
+                console.error('[Dashboard] Refresh failed:', error);
+                showToast(`${t('dashboard.toast.refresh_error')}: ${error}`, 'error');
+            }
         } finally {
             setIsRefreshing(false);
         }
@@ -469,14 +482,14 @@ function Dashboard() {
                     <div className="flex items-center gap-2 shrink-0">
                         <button
                             type="button"
-                            className={`h-9 px-3 sm:px-3.5 bg-blue-600 text-white text-xs font-semibold rounded-xl hover:bg-blue-700 active:scale-[0.98] transition-all flex items-center gap-1.5 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0b0c0e] ${isRefreshing || accounts.length === 0 ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
+                            className={`h-9 px-3 sm:px-3.5 bg-blue-600 text-white text-xs font-semibold rounded-xl hover:bg-blue-700 active:scale-[0.98] transition-all flex items-center gap-1.5 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0b0c0e] ${isGlobalRefreshing || accounts.length === 0 ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
                             onClick={handleRefreshPool}
-                            disabled={isRefreshing || accounts.length === 0}
-                            title={isRefreshing ? t('dashboard.refreshing') : t('accounts.refresh_all', 'Refresh All')}
+                            disabled={isGlobalRefreshing || accounts.length === 0}
+                            title={isGlobalRefreshing ? t('dashboard.refreshing') : t('accounts.refresh_all', 'Refresh All')}
                         >
-                            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isRefreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
+                            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isGlobalRefreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
                             <span className="hidden sm:inline">
-                                {isRefreshing ? t('dashboard.refreshing') : t('accounts.refresh_all', 'Refresh All')}
+                                {isGlobalRefreshing ? t('dashboard.refreshing') : t('accounts.refresh_all', 'Refresh All')}
                             </span>
                         </button>
                         <AddAccountDialog

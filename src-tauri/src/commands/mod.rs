@@ -612,6 +612,12 @@ pub async fn refresh_accounts_quotas_targeted_internal(
     Ok(stats)
 }
 
+/// 查询当前是否有全局配额刷新任务正在执行中（含启动刷新、后台定时刷新与手动刷新）
+#[tauri::command]
+pub async fn is_quota_refreshing() -> Result<bool, String> {
+    Ok(modules::auto_refresh::is_refreshing())
+}
+
 /// 刷新所有账号配额 (Tauri Command)
 #[tauri::command]
 pub async fn refresh_all_quotas(
@@ -621,7 +627,7 @@ pub async fn refresh_all_quotas(
     let _guard = match modules::auto_refresh::try_acquire_refresh_lock() {
         Some(guard) => guard,
         None => {
-            return Err("A quota refresh task is already in progress, please wait.".to_string());
+            return Err(modules::auto_refresh::QUOTA_REFRESH_IN_PROGRESS_ERROR.to_string());
         }
     };
     refresh_all_quotas_internal(&proxy_state, Some(app_handle)).await

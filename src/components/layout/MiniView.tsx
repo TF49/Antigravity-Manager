@@ -9,6 +9,7 @@ import {
 import { Gemini } from '@lobehub/icons';
 import { useViewStore } from '../../stores/useViewStore';
 import { useAccountStore } from '../../stores/useAccountStore';
+import { isQuotaRefreshConflictError } from '../../services/accountService';
 import { isTauri } from '../../utils/env';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
@@ -119,6 +120,7 @@ export default function MiniView() {
         accounts,
         currentAccount,
         activeClients,
+        isQuotaRefreshing,
         refreshQuota,
         refreshAllQuotas,
         fetchAccounts,
@@ -250,8 +252,15 @@ export default function MiniView() {
         );
     };
 
+    const isRefreshBusy = activeTab === 'pool' ? (isRefreshing || isQuotaRefreshing) : isRefreshing;
+
     const handleRefresh = async () => {
-        if (isRefreshing) return;
+        if (isRefreshBusy) {
+            if (activeTab === 'pool' && isQuotaRefreshing) {
+                showToast(t('accounts.refresh_already_in_progress', '后台正在刷新配额，请稍候'), 'warning');
+            }
+            return;
+        }
         setIsRefreshing(true);
         try {
             if (activeTab === 'pool') {
@@ -263,7 +272,11 @@ export default function MiniView() {
                 await fetchCurrentAccount();
             }
         } catch (e) {
-            console.error('Refresh failed:', e);
+            if (isQuotaRefreshConflictError(e)) {
+                showToast(t('accounts.refresh_already_in_progress', '后台正在刷新配额，请稍候'), 'warning');
+            } else {
+                console.error('Refresh failed:', e);
+            }
         } finally {
             setTimeout(() => setIsRefreshing(false), 800);
         }
@@ -718,7 +731,7 @@ export default function MiniView() {
                         className="p-1 rounded-lg text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.08] transition-colors cursor-pointer outline-none focus:outline-none focus:ring-0 focus-visible:ring-0"
                         title={t('common.refresh', '刷新当前额度')}
                     >
-                        <RefreshCw size={13} className={clsx(isRefreshing && "animate-spin text-blue-500")} />
+                        <RefreshCw size={13} className={clsx(isRefreshBusy && "animate-spin text-blue-500")} />
                     </button>
                     <button
                         type="button"

@@ -298,6 +298,7 @@
         "startup_refresh_off": "關",
         "startup_refresh_tooltip": "帳號載入完成後非同步重新整理一次全部配額（滑動視窗：最多 5 個帳號並發，按設定延遲讓位）",
         "refresh_selected": "重新整理 ({{count}})",
+        "refresh_already_in_progress": "背景正在重新整理配額，請稍候",
         "export_selected": "匯出 ({{count}})",
         "delete_selected": "刪除 ({{count}})",
         "current": "當前",

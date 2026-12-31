@@ -983,6 +983,10 @@ impl AxumServer {
             .route("/accounts/current", get(admin_get_current_account))
             .route("/accounts/switch", post(admin_switch_account))
             .route("/accounts/refresh", post(admin_refresh_all_quotas))
+            .route(
+                "/accounts/refresh/status",
+                get(admin_get_quota_refresh_status),
+            )
             .route("/accounts/:accountId", delete(admin_delete_account))
             .route(
                 "/accounts/:accountId/release-qos",
@@ -2177,6 +2181,12 @@ async fn admin_switch_account(
     }
 }
 
+async fn admin_get_quota_refresh_status() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "refreshing": crate::modules::auto_refresh::is_refreshing(),
+    }))
+}
+
 async fn admin_refresh_all_quotas(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
@@ -2184,7 +2194,7 @@ async fn admin_refresh_all_quotas(
         (
             StatusCode::CONFLICT,
             Json(ErrorResponse {
-                error: "A quota refresh task is already in progress, please wait.".to_string(),
+                error: crate::modules::auto_refresh::QUOTA_REFRESH_IN_PROGRESS_ERROR.to_string(),
             }),
         )
     })?;
@@ -7870,6 +7880,16 @@ pub(crate) mod admin_parity_tests {
         // 1. Reject concurrent invocation with 409 Conflict when another refresh holds the global lock.
         let held = crate::modules::auto_refresh::try_acquire_refresh_lock()
             .expect("refresh lock should be free");
+        let status_busy = super::admin_get_quota_refresh_status()
+            .await
+            .into_response();
+        assert_eq!(status_busy.status(), axum::http::StatusCode::OK);
+        let status_busy_body = axum::body::to_bytes(status_busy.into_body(), 1024)
+            .await
+            .unwrap();
+        let status_busy_json: serde_json::Value =
+            serde_json::from_slice(&status_busy_body).unwrap();
+        assert_eq!(status_busy_json["refreshing"], serde_json::json!(true));
         let rejected =
             match super::admin_refresh_all_quotas(axum::extract::State(state.clone())).await {
                 Ok(_) => panic!("admin_refresh_all_quotas must reject concurrent refresh"),
@@ -7887,6 +7907,17 @@ pub(crate) mod admin_parity_tests {
         );
         assert_eq!(state.token_manager.len(), 1);
         drop(held);
+
+        let status_idle = super::admin_get_quota_refresh_status()
+            .await
+            .into_response();
+        assert_eq!(status_idle.status(), axum::http::StatusCode::OK);
+        let status_idle_body = axum::body::to_bytes(status_idle.into_body(), 1024)
+            .await
+            .unwrap();
+        let status_idle_json: serde_json::Value =
+            serde_json::from_slice(&status_idle_body).unwrap();
+        assert_eq!(status_idle_json["refreshing"], serde_json::json!(false));
 
         // 2. When unlocked, admin_refresh_all_quotas succeeds, updates refresh timestamp, reloads pool, and releases lock.
         let response = super::admin_refresh_all_quotas(axum::extract::State(state.clone()))

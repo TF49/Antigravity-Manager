@@ -98,7 +98,7 @@ const router = createBrowserRouter([
 
 function App() {
   const { config, loadConfig } = useConfigStore();
-  const { fetchCurrentAccount, fetchAccounts } = useAccountStore();
+  const { fetchCurrentAccount, fetchAccounts, setQuotaRefreshing, syncQuotaRefreshingState } = useAccountStore();
   const { t, i18n } = useTranslation();
 
   useEffect(() => {
@@ -147,6 +147,7 @@ function App() {
 
   // Listen for tray events
   useEffect(() => {
+    void syncQuotaRefreshingState();
     if (!isTauri()) return;
     const unlistenPromises: Promise<() => void>[] = [];
 
@@ -174,6 +175,13 @@ function App() {
         if (useViewStore.getState().isMiniView) {
           useViewStore.getState().setMiniView(false);
         }
+      })
+    );
+
+    // 监听后端全局配额刷新开始/结束状态（含启动刷新、定时刷新、预热后刷新、手动刷新）
+    unlistenPromises.push(
+      listen<boolean>('quota_refresh://status', (event) => {
+        setQuotaRefreshing(Boolean(event.payload));
       })
     );
 

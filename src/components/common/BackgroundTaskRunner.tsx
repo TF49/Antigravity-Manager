@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useConfigStore } from '../../stores/useConfigStore';
 import { useAccountStore } from '../../stores/useAccountStore';
+import { isQuotaRefreshConflictError } from '../../services/accountService';
 
 function BackgroundTaskRunner() {
     const { config } = useConfigStore();
@@ -26,7 +27,11 @@ function BackgroundTaskRunner() {
         if (auto_refresh && !prevAutoRefreshRef.current && !isFirstMount) {
             console.log('[BackgroundTask] Auto-refresh manually toggled on, executing once...');
             refreshAllQuotas().catch((err) => {
-                console.error('[BackgroundTask] Manual toggle quota refresh failed:', err);
+                if (isQuotaRefreshConflictError(err)) {
+                    console.info('[BackgroundTask] Quota refresh already in progress, skipping duplicate toggle refresh.');
+                } else {
+                    console.error('[BackgroundTask] Manual toggle quota refresh failed:', err);
+                }
             });
         }
         prevAutoRefreshRef.current = auto_refresh;
